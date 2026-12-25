@@ -4,9 +4,8 @@ These are measurements, not marketing targets. Re-run `pnpm measure:performance`
 
 ## Environment
 
-- Windows 11 Pro x64, build 26200
-- AMD Ryzen 9 9950X, 16 cores / 32 logical processors
-- 64 GB RAM
+- Windows 11 x64
+- A desktop computer with 16 cores / 32 logical processors and 64 GB RAM
 - FFmpeg/ffprobe 8.1.2 full GPL development build
 - Playwright Chromium 140 through Playwright 1.62.1
 

@@ -119,11 +119,10 @@ signed installer or reviewed media-engine bundle is claimed.
 
 - Repository began as an empty directory with no Git metadata or project files.
 - Initialized a local Git repository on `main`.
-- Workspace lease: `morflow/full-build`, agent `codex-root`; released after final verification on 2026-08-30.
-- Host: Windows 11-compatible x64 build 26200, 64 GB RAM.
+- Host: Windows 11 x64.
 - Tools: Node 24.18.0, pnpm 11.17.0, Rust/Cargo 1.97.1, Tauri CLI 2.11.4, FFmpeg/ffprobe 8.1.2.
 - Missing optional local tools: libvips, gifski, ImageMagick.
-- BrowserOS neo was used for read-only review of current official FFmpeg,
+- Read-only review of current official FFmpeg,
   ffprobe, FFmpeg legal-checklist, and SLSA provenance documentation. No account
   action, download, or external mutation was performed.
 
@@ -139,7 +138,6 @@ signed installer or reviewed media-engine bundle is claimed.
 Checks run so far:
 
 - Repository and workspace instruction audit: passed.
-- Workspace lease conflict check: no conflicting Morflo lease.
 - Local toolchain probe: passed; optional image/GIF engines absent.
 - FFmpeg version/license/capability probe: passed for the observed development engine.
 - Gate 0 documentation structure and secret-pattern scan: passed.
@@ -618,12 +616,6 @@ Current release-candidate checks:
   with legibility/distinctiveness/balance/color/scalability/craft scores of
   4/4/5/5/4/5. `master-review.json` and the shipped case are now versioned;
   the seven generated icon outputs remained byte-identical.
-- Registered Morflo in the owner's private control plane, recording the local
-  checkout alias, publication intent, risk level, exact GitHub identity, and
-  SHA-256-bound IconFlow outputs. Validation and render-freshness checks passed
-  with zero errors; the only warnings were pre-existing and unrelated. The
-  control plane is permanently private, so its repository name, commit
-  identifiers, and registry contents are deliberately not reproduced here.
 
 ### Reviewed media-engine intake gate (implementation gate)
 

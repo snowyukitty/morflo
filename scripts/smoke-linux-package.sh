@@ -28,7 +28,9 @@ if ldd "$smoke_directory/usr/bin/morflo" | grep "not found"; then
 fi
 cat "$smoke_directory/usr/share/applications/Morflo.desktop"
 
-if strings "$smoke_directory/usr/bin/morflo" | grep -E "(/mnt/[a-z]/AI_Projects|[A-Z]:\\\\AI_Projects)"; then
+# The checkout this package was built from must not be readable in the binary.
+source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+if strings "$smoke_directory/usr/bin/morflo" | grep -F -- "$source_root/"; then
   echo "package contains a private build path" >&2
   exit 1
 fi

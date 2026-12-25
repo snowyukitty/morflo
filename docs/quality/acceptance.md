@@ -81,7 +81,7 @@ work without an engine.
 
 The installed engine-free GUI gesture is unrun. Morflo's discovery reads the
 persistent machine and user registry `Path`, and staging that state on this host
-would require removing the owner's WinGet FFmpeg installation.
+would require removing the FFmpeg installed on the test computer.
 
 ## Acceptance boundary
 
