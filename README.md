@@ -8,6 +8,10 @@ an image engine built into the app: no account, upload, or FFmpeg setup required
 Video conversion and animated GIF creation use a compatible locally installed
 FFmpeg/ffprobe pair when one is available.
 
+**[See the next Morflo at morflo.pages.dev](https://morflo.pages.dev/)**, in English, Japanese and
+Traditional Chinese. It shows a new window that is not in this repository yet: the
+source and the pictures below are the earlier 0.3.0 design. Neither has a public download.
+
 [Getting started](docs/guides/getting-started.md) ·
 [Compress images](docs/guides/compress-images-offline.md) ·
 [Supported formats](#supported-formats) ·
