@@ -21,7 +21,7 @@ and [scope](docs/product/scope.md) before starting a large change.
 
 ## Work on code or documentation
 
-Read the repository instructions and [development setup](docs/development.md).
+Read the [development setup](docs/development.md).
 Use pnpm with the checked-in lockfile. Keep a change focused and run
 `pnpm verify:quality`; real-engine changes also need `pnpm test:real` and
 relevant native evidence. Explain any check that could not run.
@@ -29,8 +29,8 @@ relevant native evidence. Explain any check that could not run.
 Preserve originals, default to collision-safe outputs, and keep filesystem and
 process authority in Rust. Never add telemetry, remote runtime assets, engine
 binaries or user-controlled shell commands. Test formats against generated
-fixtures, not extension assumptions. Keep user-facing and technical text in
-English. Useful documentation contributions include clearer instructions,
+fixtures, not extension assumptions. Technical text is English; what the app says is
+in English, Japanese and Traditional Chinese under `src/i18n`. Useful documentation contributions include clearer instructions,
 accessible screenshots and reproducible troubleshooting.
 
 Explain the problem, resulting behavior and actual checks in a pull request.

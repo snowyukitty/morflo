@@ -1,12 +1,5 @@
 import type { CapabilityRegistry, MediaFile } from "../types";
 
-const transparentWarning = {
-  code: "alpha-flatten",
-  title: "JPEG has no transparency",
-  message: "Transparent areas will use the background color you choose.",
-  severity: "warning" as const,
-};
-
 const files = {
   queue: [
     {
@@ -18,13 +11,13 @@ const files = {
       status: "ready",
       phase: "Waiting",
       width: 2400,
-      height: 3000,
+      height: 3200,
       hasAlpha: true,
-      warnings: [transparentWarning],
+      warnings: [],
     },
     {
       id: "product-photo",
-      name: "O'Reilly cup.jpg",
+      name: "O'Reilly jumper.jpg",
       extension: "jpg",
       sizeBytes: 8_243_113,
       kind: "image",
@@ -53,6 +46,51 @@ const files = {
       warnings: [],
     },
   ],
+  // Really see-through, only an alpha channel, and no alpha at all.
+  transparency: [
+    {
+      id: "summer-poster",
+      name: "goldfish sticker.png",
+      extension: "png",
+      sizeBytes: 2_100_000,
+      kind: "image",
+      status: "ready",
+      phase: "Waiting",
+      width: 2400,
+      height: 3200,
+      hasAlpha: true,
+      transparent: true,
+      warnings: [],
+    },
+    {
+      id: "waiting-jpg",
+      name: "西瓜 screenshot.png",
+      extension: "png",
+      sizeBytes: 1_500_000,
+      kind: "image",
+      status: "ready",
+      phase: "Waiting",
+      width: 2400,
+      height: 2400,
+      hasAlpha: true,
+      transparent: false,
+      warnings: [],
+    },
+    {
+      id: "product-photo",
+      name: "O'Reilly jumper.jpg",
+      extension: "jpg",
+      sizeBytes: 8_243_113,
+      kind: "image",
+      status: "ready",
+      phase: "Waiting",
+      width: 4032,
+      height: 3024,
+      hasAlpha: false,
+      transparent: false,
+      warnings: [],
+    },
+  ],
   active: [
     {
       id: "active-mov",
@@ -72,10 +110,9 @@ const files = {
       chapterCount: 4,
       warnings: [
         {
-          code: "streams",
-          title: "This file has extra streams",
-          message:
-            "Morflo will preserve both audio tracks, the compatible subtitle, and chapters.",
+          code: "multiple-audio",
+          title: "Multiple audio tracks",
+          message: "Morflo will re-encode every audio track for the selected container.",
           severity: "info",
         },
       ],
@@ -174,13 +211,45 @@ const files = {
       warnings: [],
       error: {
         code: "damaged_input",
-        title: "This image appears to be damaged",
-        message: "Morflo could read the file header, but the image data ended unexpectedly.",
+        title: "This file appears to be damaged",
+        message: "The file header or media data ended unexpectedly.",
         technicalDetails: "ffprobe exited with code 1: invalid WebP chunk at byte 127,992",
       },
     },
   ],
 } satisfies Record<string, MediaFile[]>;
+
+/** A copy that was interrupted, beside files that are whole. */
+function cutFiles(): MediaFile[] {
+  const [, photo, film] = files.queue;
+  const [, melon] = files.transparency;
+  if (!photo || !film || !melon) return [];
+  const cut = (title: string, message: string): Pick<MediaFile, "warnings"> => ({
+    warnings: [{ code: "cut-short", title, message, severity: "warning" }],
+  });
+  return [
+    {
+      ...photo,
+      id: "cut-photo",
+      name: "cover.jpg",
+      sizeBytes: 5_120_000,
+      transparent: false,
+      ...cut(
+        "Part of this picture is missing",
+        "The file was cut short, so the rest of the picture is gone. Look for a complete copy, or use what is left.",
+      ),
+    },
+    { ...photo, transparent: false },
+    melon,
+    {
+      ...film,
+      ...cut(
+        "This video ends early",
+        "The file was cut short, so its end is missing. Morflo converts the part that is there.",
+      ),
+    },
+  ];
+}
 
 const batchFiles: MediaFile[] = Array.from({ length: 20 }, (_, index) => ({
   id: `batch-${index + 1}`,
@@ -229,7 +298,7 @@ export const nativeDemoCapabilities: CapabilityRegistry = {
   engine: {
     available: true,
     name: "Morflo built-in image engine",
-    version: "0.3.0",
+    version: "0.4.0",
     source: "native",
     diagnostic: "No development or system engine pair was found",
   },
@@ -237,12 +306,7 @@ export const nativeDemoCapabilities: CapabilityRegistry = {
     { format: "png", available: true },
     { format: "jpeg", available: true },
     { format: "ico", available: true },
-    {
-      format: "webp",
-      available: false,
-      reason:
-        "Needs a local media engine. Morflo's built-in engine can only write WebP losslessly, which would enlarge most photographs.",
-    },
+    { format: "webp", available: true },
     {
       format: "avif",
       available: false,
@@ -297,13 +361,15 @@ export function getDemoFiles(state: string | null): MediaFile[] {
         phase: "Needs attention",
         error: {
           code: "engine_missing",
-          title: "A local media engine is needed",
-          message: "Choose a compatible FFmpeg and ffprobe folder, then try this file again.",
+          title: "This file needs a local media engine",
+          message:
+            "Morflo's built-in engine reads common images. Install a compatible FFmpeg build, or choose an engine folder in Diagnostics, to open videos and other formats.",
         },
       },
     ];
   }
   if (state === "engine-native") return structuredClone(files.queue.slice(0, 2));
+  if (state === "cut") return structuredClone(cutFiles());
   if (state === "batch") return structuredClone(batchFiles);
   if (state === "partial") {
     const completedFile = files.complete.at(1);

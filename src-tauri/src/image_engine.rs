@@ -6,12 +6,14 @@
 //! module is a second engine compiled directly into Morflo from permissively
 //! licensed Rust crates, so the common image journeys always work.
 //!
-//! It is deliberately narrower than FFmpeg and says so. It encodes PNG, JPEG
-//! and multi-resolution ICO, which cover converting a common image, converting
-//! a batch, and creating a favicon. WebP and AVIF output stay with the media
-//! engine: the available pure-Rust WebP encoder is lossless only, so a photo
-//! would grow instead of shrink, and advertising a quality control that cannot
-//! act would break Morflo's promise that an offered capability actually works.
+//! It is deliberately narrower than FFmpeg and says so. It encodes PNG, JPEG,
+//! WebP and multi-resolution ICO, which cover converting a common image,
+//! converting a batch, making a smaller web image, and creating a favicon. AVIF
+//! output stays with the media engine.
+//!
+//! An embedded RGB colour profile travels with the picture. Phones commonly
+//! save photos in a wider colour space than sRGB, and dropping the profile that
+//! says so would make every converted photo look slightly washed out.
 //!
 //! Video, animated GIF creation, and every frame-accurate journey remain media
 //! engine work. This module never spawns a process and never touches the
@@ -19,7 +21,7 @@
 
 use std::{
     fs::File,
-    io::{BufWriter, Read as _},
+    io::{BufWriter, Read as _, Write},
     path::{Path, PathBuf},
 };
 
@@ -35,9 +37,15 @@ use image::{
     metadata::Orientation,
 };
 
-use crate::domain::{
-    ConversionError, ConversionErrorCode, EngineInfo, EngineSource, FormatCapability,
-    ImageSettings, MetadataPolicy, OutputFormat, Quality, ResizeMode,
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    colour_profile::colours_only,
+    domain::{
+        ConversionError, ConversionErrorCode, EngineInfo, EngineSource, FormatCapability,
+        ImageSettings, MetadataPolicy, OutputFormat, Quality, ResizeMode,
+    },
+    webp_encoder::{self, WebpEncodeError},
 };
 
 /// Windows icon sizes Morflo writes into every ICO, matching the media-engine
@@ -45,8 +53,12 @@ use crate::domain::{
 pub const ICO_SIZES: [u32; 4] = [16, 32, 48, 256];
 
 /// Formats this engine can write without a media engine.
-pub const NATIVE_OUTPUTS: [OutputFormat; 3] =
-    [OutputFormat::Png, OutputFormat::Jpeg, OutputFormat::Ico];
+pub const NATIVE_OUTPUTS: [OutputFormat; 4] = [
+    OutputFormat::Png,
+    OutputFormat::Jpeg,
+    OutputFormat::Webp,
+    OutputFormat::Ico,
+];
 
 /// Upper bound on a decoded surface, mirroring the media-engine probe guard.
 const MAX_SOURCE_DIMENSION: u32 = 100_000;
@@ -63,6 +75,10 @@ const MAX_SOURCE_DIMENSION: u32 = 100_000;
 /// people produced, so the budget is checked here against the header before any
 /// surface is materialized.
 const MAX_DECODE_ALLOCATION: u64 = 768 * 1024 * 1024;
+/// Room for a 12-megapixel photo at the largest offered scale, 400 percent.
+const MAX_RESIZED_ALLOCATION: u64 = 1024 * 1024 * 1024;
+/// Any picture that can be decoded can also be made smaller within this.
+const MAX_RESIZE_WORKSPACE: u64 = 4 * MAX_DECODE_ALLOCATION;
 
 /// Bytes one pixel occupies once decoded to RGBA8, the widest form Morflo
 /// materializes.
@@ -89,6 +105,9 @@ pub struct NativeImageFacts {
 /// One image conversion the built-in engine can perform end to end.
 #[derive(Debug, Clone)]
 pub struct NativeImageTask {
+    /// Encoder quality chosen while fitting a size limit. `None` uses the
+    /// value behind the person's own quality choice.
+    pub lossy_quality: Option<u8>,
     pub source: PathBuf,
     pub target: PathBuf,
     pub format: OutputFormat,
@@ -120,14 +139,11 @@ pub fn outputs() -> Vec<FormatCapability> {
 
 fn unavailable_reason(format: OutputFormat) -> &'static str {
     match format {
-        OutputFormat::Webp => {
-            "Needs a local media engine. Morflo's built-in engine can only write WebP losslessly, which would enlarge most photographs."
-        }
         OutputFormat::Avif => "Needs a local media engine with Morflo's validated AV1 encoder.",
         OutputFormat::Mp4 | OutputFormat::Webm | OutputFormat::Gif => {
             "Needs a local media engine. Morflo's built-in engine converts images only."
         }
-        OutputFormat::Png | OutputFormat::Jpeg | OutputFormat::Ico => {
+        OutputFormat::Png | OutputFormat::Jpeg | OutputFormat::Webp | OutputFormat::Ico => {
             "Available from Morflo's built-in image engine."
         }
     }
@@ -189,7 +205,7 @@ fn format_labels(format: ImageFormat) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn decode_limits() -> image::Limits {
+pub(crate) fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
     limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
@@ -311,12 +327,33 @@ fn skip_sub_blocks(header: &[u8], mut cursor: usize) -> Option<usize> {
     }
 }
 
+/// Encoder quality behind the plain-language choice, or `None` when the format
+/// has no lossy quality. WebP matches the values used with the media engine.
+pub fn lossy_quality(format: OutputFormat, quality: Quality) -> Option<u8> {
+    match (format, quality) {
+        (OutputFormat::Jpeg, Quality::Smaller) => Some(78),
+        (OutputFormat::Jpeg, Quality::Balanced) => Some(85),
+        (OutputFormat::Jpeg, Quality::Best) => Some(93),
+        (OutputFormat::Webp, Quality::Smaller) => Some(70),
+        (OutputFormat::Webp, Quality::Balanced) => Some(82),
+        (OutputFormat::Webp, Quality::Best) => Some(92),
+        _ => None,
+    }
+}
+
 /// Convert one image into `task.target`.
 ///
 /// The caller owns `target` as an exclusively created partial file, so this
 /// writes into that existing path and never chooses a name or publishes a
 /// result. Blocking work; run it off the async runtime.
-pub fn convert(task: &NativeImageTask) -> Result<(), ConversionError> {
+///
+/// `cancellation` is checked between steps and while bytes are written, so a
+/// stopped conversion ends without finishing an encode nobody wants. The caller
+/// still owns and removes the partial file.
+pub fn convert(
+    task: &NativeImageTask,
+    cancellation: &CancellationToken,
+) -> Result<(), ConversionError> {
     if !supports(task.format) {
         return Err(ConversionError::new(
             ConversionErrorCode::UnsupportedCodec,
@@ -325,22 +362,105 @@ pub fn convert(task: &NativeImageTask) -> Result<(), ConversionError> {
         ));
     }
 
-    let image = decode(&task.source)?;
-    let resized = apply_resize(image, &task.settings)?;
+    stop_if_canceled(cancellation)?;
+    let decoded = decode(&task.source)?;
+    stop_if_canceled(cancellation)?;
+    let resized = DecodedImage {
+        pixels: apply_resize(decoded.pixels, &task.settings)?,
+        icc_profile: decoded.icc_profile,
+    };
+    stop_if_canceled(cancellation)?;
 
-    match task.format {
-        OutputFormat::Png => write_png(&resized, task),
-        OutputFormat::Jpeg => write_jpeg(&resized, task),
-        OutputFormat::Ico => write_ico(&resized, task),
+    let written = match task.format {
+        OutputFormat::Png => write_png(&resized, task, cancellation),
+        OutputFormat::Jpeg => write_jpeg(&resized, task, cancellation),
+        OutputFormat::Webp => write_webp(&resized, task, cancellation),
+        OutputFormat::Ico => write_ico(&resized.pixels, task, cancellation),
         _ => Err(ConversionError::new(
             ConversionErrorCode::UnsupportedCodec,
             "This output is unavailable",
             unavailable_reason(task.format),
         )),
+    };
+    // A stopped writer surfaces as an encoder failure; report the real cause.
+    stop_if_canceled(cancellation)?;
+    written
+}
+
+fn stop_if_canceled(cancellation: &CancellationToken) -> Result<(), ConversionError> {
+    if cancellation.is_cancelled() {
+        return Err(ConversionError::new(
+            ConversionErrorCode::Canceled,
+            "Conversion canceled",
+            "The source stayed untouched and the temporary output was removed.",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses further bytes once the work has been stopped, which ends encoders
+/// that have no stop signal of their own.
+struct StoppableWriter<'a, W> {
+    inner: W,
+    cancellation: &'a CancellationToken,
+}
+
+impl<W: Write> Write for StoppableWriter<'_, W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.cancellation.is_cancelled() {
+            return Err(std::io::Error::other("the conversion was canceled"));
+        }
+        self.inner.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
-fn decode(path: &Path) -> Result<DynamicImage, ConversionError> {
+/// Upright pixels plus the colour profile that says what they mean.
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub pixels: DynamicImage,
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+/// Whether [`decode`] can read this file, judged by content rather than name.
+pub fn can_decode(path: &Path) -> bool {
+    inspect(path).is_some()
+}
+
+/// Read the colour profile a picture carries, without decoding its pixels.
+pub fn read_icc_profile(path: &Path) -> Option<Vec<u8>> {
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().ok()?;
+    colours_only(&decoder.icc_profile().ok().flatten()?)
+}
+
+/// Give a finished WebP the colour profile of the photo it came from.
+///
+/// FFmpeg passes a profile through to PNG and JPEG but writes WebP without it,
+/// so a wide-gamut phone photo would come out visibly duller. This adds the
+/// missing chunk to the partial file and leaves the encoded picture alone.
+pub fn carry_icc_profile_to_webp(source: &Path, target: &Path) -> Result<(), ConversionError> {
+    let Some(profile) = read_icc_profile(source) else {
+        return Ok(());
+    };
+    if read_icc_profile(target).is_some() {
+        return Ok(());
+    }
+    let Some(facts) = inspect(target) else {
+        return Ok(());
+    };
+    let encoded = std::fs::read(target).map_err(|error| encode_error(&error.to_string()))?;
+    let tagged = webp_encoder::embed_icc_profile(&encoded, facts.width, facts.height, &profile)
+        .ok_or_else(|| encode_error("the picture could not carry its colour profile"))?;
+    std::fs::write(target, tagged).map_err(|error| encode_error(&error.to_string()))
+}
+
+/// Decode one image upright, within Morflo's memory budget.
+pub fn decode(path: &Path) -> Result<DecodedImage, ConversionError> {
     let reader = ImageReader::open(path)
         .map_err(|error| decode_error("This image could not be opened", &error.to_string()))?
         .with_guessed_format()
@@ -355,10 +475,59 @@ fn decode(path: &Path) -> Result<DynamicImage, ConversionError> {
     // EXIF orientation is metadata, but ignoring it would rotate the visible
     // result, so it is baked into the pixels the same way a viewer shows them.
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc_profile = decoder
+        .icc_profile()
+        .ok()
+        .flatten()
+        .and_then(|profile| colours_only(&profile));
     let mut image = DynamicImage::from_decoder(decoder)
         .map_err(|error| decode_error("This image could not be decoded", &error.to_string()))?;
     image.apply_orientation(orientation);
-    Ok(image)
+    Ok(DecodedImage {
+        pixels: image,
+        icc_profile,
+    })
+}
+
+/// Whether any pixel of the picture is less than opaque.
+///
+/// `None` when it cannot be read, or when the file holds more than one picture
+/// and this one may not be the one that gets converted. Nobody should mistake
+/// an unseen picture for an opaque one.
+pub fn has_transparent_pixels(path: &Path) -> Option<bool> {
+    if !holds_a_single_picture(path)? {
+        return None;
+    }
+    let pixels = decode(path).ok()?.pixels;
+    Some(match &pixels {
+        DynamicImage::ImageLumaA8(image) => image.pixels().any(|pixel| pixel.0[1] < u8::MAX),
+        DynamicImage::ImageRgba8(image) => image.pixels().any(|pixel| pixel.0[3] < u8::MAX),
+        DynamicImage::ImageLumaA16(image) => image.pixels().any(|pixel| pixel.0[1] < u16::MAX),
+        DynamicImage::ImageRgba16(image) => image.pixels().any(|pixel| pixel.0[3] < u16::MAX),
+        // Unrounded, and an alpha that is not a number is not opaque either.
+        DynamicImage::ImageRgba32F(image) => image
+            .pixels()
+            .any(|pixel| pixel.0[3].is_nan() || pixel.0[3] < 1.0),
+        other if other.color().has_alpha() => return None,
+        _ => false,
+    })
+}
+
+/// `None` when the file cannot be read far enough to tell.
+fn holds_a_single_picture(path: &Path) -> Option<bool> {
+    let format = ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .format()?;
+    let header = read_header(path)?;
+    match format {
+        // The picture data has to be in sight, or a late `acTL` could be missed.
+        ImageFormat::Png if !header.windows(4).any(|window| window == b"IDAT") => None,
+        ImageFormat::Png | ImageFormat::WebP => Some(!detects_animation(path, format)),
+        ImageFormat::Gif | ImageFormat::Ico => Some(false),
+        _ => Some(true),
+    }
 }
 
 /// Refuse a surface Morflo would have to materialize beyond its budget.
@@ -409,17 +578,46 @@ fn apply_resize(
     settings: &ImageSettings,
 ) -> Result<DynamicImage, ConversionError> {
     let (width, height) = (image.width(), image.height());
+    let (target_width, target_height) = target_size((width, height), settings)?;
     let resized = match settings.resize_mode {
         ResizeMode::Original => return Ok(image),
+        ResizeMode::Width | ResizeMode::Height | ResizeMode::Percentage => {
+            within_resize_budget(width, (target_width, target_height))?;
+            image.resize_exact(target_width, target_height, FilterType::Lanczos3)
+        }
+        ResizeMode::Contain => {
+            within_resize_budget(
+                width,
+                fitted_size((width, height), (target_width, target_height), f64::min),
+            )?;
+            image.resize(target_width, target_height, FilterType::Lanczos3)
+        }
+        ResizeMode::Cover => {
+            // The picture is enlarged to cover the frame before it is cropped.
+            within_resize_budget(
+                width,
+                fitted_size((width, height), (target_width, target_height), f64::max),
+            )?;
+            image.resize_to_fill(target_width, target_height, FilterType::Lanczos3)
+        }
+    };
+    Ok(resized)
+}
+
+/// The size a setting asks for. For Contain and Cover it is the frame.
+fn target_size(
+    (width, height): (u32, u32),
+    settings: &ImageSettings,
+) -> Result<(u32, u32), ConversionError> {
+    Ok(match settings.resize_mode {
+        ResizeMode::Original => (width, height),
         ResizeMode::Width => {
             let target = validate_dimension(settings.width, "width")?;
-            let scaled = scale_other(height, width, target);
-            image.resize_exact(target, scaled, FilterType::Lanczos3)
+            (target, scale_other(height, width, target))
         }
         ResizeMode::Height => {
             let target = validate_dimension(settings.height, "height")?;
-            let scaled = scale_other(width, height, target);
-            image.resize_exact(scaled, target, FilterType::Lanczos3)
+            (scale_other(width, height, target), target)
         }
         ResizeMode::Percentage => {
             let percentage = settings.percentage.ok_or_else(|| {
@@ -431,22 +629,55 @@ fn apply_resize(
                 ));
             }
             let factor = f64::from(percentage) / 100.0;
-            let target_width = scaled_dimension(width, factor);
-            let target_height = scaled_dimension(height, factor);
-            image.resize_exact(target_width, target_height, FilterType::Lanczos3)
+            (
+                scaled_dimension(width, factor),
+                scaled_dimension(height, factor),
+            )
         }
-        ResizeMode::Contain => {
-            let target_width = validate_dimension(settings.width, "width")?;
-            let target_height = validate_dimension(settings.height, "height")?;
-            image.resize(target_width, target_height, FilterType::Lanczos3)
-        }
-        ResizeMode::Cover => {
-            let target_width = validate_dimension(settings.width, "width")?;
-            let target_height = validate_dimension(settings.height, "height")?;
-            image.resize_to_fill(target_width, target_height, FilterType::Lanczos3)
-        }
-    };
-    Ok(resized)
+        ResizeMode::Contain | ResizeMode::Cover => (
+            validate_dimension(settings.width, "width")?,
+            validate_dimension(settings.height, "height")?,
+        ),
+    })
+}
+
+fn fitted_size(
+    (width, height): (u32, u32),
+    (frame_width, frame_height): (u32, u32),
+    choose: fn(f64, f64) -> f64,
+) -> (u32, u32) {
+    let scale = choose(
+        f64::from(frame_width) / f64::from(width.max(1)),
+        f64::from(frame_height) / f64::from(height.max(1)),
+    );
+    let side = |value: u32| (f64::from(value) * scale).ceil().max(1.0) as u32;
+    (side(width), side(height))
+}
+
+/// Refuse an enlargement before allocating it.
+///
+/// A one-pixel strip asked to be 1,920 px wide would need tens of gigabytes. A
+/// failed allocation ends the whole application, so it must never be tried.
+fn within_resize_budget(
+    source_width: u32,
+    (width, height): (u32, u32),
+) -> Result<(), ConversionError> {
+    let result = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(DECODED_BYTES_PER_PIXEL);
+    // Heights are resampled first, at the source width, in floating point.
+    let working = u64::from(source_width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4 * DECODED_BYTES_PER_PIXEL);
+    if result > MAX_RESIZED_ALLOCATION || working > MAX_RESIZE_WORKSPACE {
+        return Err(ConversionError::invalid(
+            "This size is too large for the built-in engine. Choose smaller dimensions.",
+        )
+        .with_details(format!(
+            "{width}x{height} needs {result} bytes for the result and {working} bytes while resizing."
+        )));
+    }
+    Ok(())
 }
 
 /// Preserve aspect ratio the way the media-engine `scale=w:-2` filter does,
@@ -476,47 +707,115 @@ fn validate_dimension(value: Option<u32>, label: &str) -> Result<u32, Conversion
     Ok(value)
 }
 
-fn write_png(image: &DynamicImage, task: &NativeImageTask) -> Result<(), ConversionError> {
+fn write_png(
+    image: &DecodedImage,
+    task: &NativeImageTask,
+    cancellation: &CancellationToken,
+) -> Result<(), ConversionError> {
     let compression = match task.settings.quality {
         Quality::Smaller => CompressionType::Best,
         Quality::Balanced => CompressionType::Default,
         Quality::Best => CompressionType::Default,
     };
-    let rgba = image.to_rgba8();
-    let writer = BufWriter::new(open_target(&task.target)?);
-    PngEncoder::new_with_quality(writer, compression, PngFilterType::Adaptive)
-        .write_image(
-            rgba.as_raw(),
-            rgba.width(),
-            rgba.height(),
-            ColorType::Rgba8.into(),
-        )
-        .map_err(|error| encode_error(&error.to_string()))
+    let mut writer = open_target(&task.target, cancellation)?;
+    encode_png(image, compression, &mut writer)?;
+    finish(writer)
 }
 
-fn write_jpeg(image: &DynamicImage, task: &NativeImageTask) -> Result<(), ConversionError> {
+/// Encode upright pixels as PNG with their colour profile.
+pub fn encode_png(
+    image: &DecodedImage,
+    compression: CompressionType,
+    writer: impl Write,
+) -> Result<(), ConversionError> {
+    let mut encoder = PngEncoder::new_with_quality(writer, compression, PngFilterType::Adaptive);
+    if let Some(profile) = &image.icc_profile {
+        encoder
+            .set_icc_profile(profile.clone())
+            .map_err(|error| encode_error(&error.to_string()))?;
+    }
+    // An opaque picture is stored without an alpha channel: the file is smaller
+    // and nothing downstream has to treat it as transparent.
+    let written = if image.pixels.color().has_alpha() {
+        let pixels = image.pixels.to_rgba8();
+        let (width, height) = pixels.dimensions();
+        encoder.write_image(pixels.as_raw(), width, height, ColorType::Rgba8.into())
+    } else {
+        let pixels = image.pixels.to_rgb8();
+        let (width, height) = pixels.dimensions();
+        encoder.write_image(pixels.as_raw(), width, height, ColorType::Rgb8.into())
+    };
+    written.map_err(|error| encode_error(&error.to_string()))
+}
+
+fn write_jpeg(
+    image: &DecodedImage,
+    task: &NativeImageTask,
+    cancellation: &CancellationToken,
+) -> Result<(), ConversionError> {
     // JPEG has no alpha, so a transparent source is flattened onto the chosen
     // background before encoding rather than losing its visible content.
-    let flattened = flatten(image, parse_background(&task.settings.background)?);
-    let quality = match task.settings.quality {
-        Quality::Smaller => 78,
-        Quality::Balanced => 85,
-        Quality::Best => 93,
-    };
-    let mut writer = BufWriter::new(open_target(&task.target)?);
-    JpegEncoder::new_with_quality(&mut writer, quality)
+    let flattened = flatten(&image.pixels, parse_background(&task.settings.background)?);
+    let quality = task
+        .lossy_quality
+        .or_else(|| lossy_quality(OutputFormat::Jpeg, task.settings.quality))
+        .unwrap_or(85);
+    let mut writer = open_target(&task.target, cancellation)?;
+    let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
+    if let Some(profile) = &image.icc_profile {
+        encoder
+            .set_icc_profile(profile.clone())
+            .map_err(|error| encode_error(&error.to_string()))?;
+    }
+    encoder
         .encode(
             flattened.as_raw(),
             flattened.width(),
             flattened.height(),
             ColorType::Rgb8.into(),
         )
-        .map_err(|error| encode_error(&error.to_string()))
+        .map_err(|error| encode_error(&error.to_string()))?;
+    finish(writer)
+}
+
+fn write_webp(
+    image: &DecodedImage,
+    task: &NativeImageTask,
+    cancellation: &CancellationToken,
+) -> Result<(), ConversionError> {
+    let quality = task
+        .lossy_quality
+        .or_else(|| lossy_quality(OutputFormat::Webp, task.settings.quality))
+        .unwrap_or(82);
+    let encoded = webp_encoder::encode_lossy(
+        &image.pixels,
+        quality,
+        image.icc_profile.as_deref(),
+        cancellation,
+    )
+    .map_err(|error| match error {
+        WebpEncodeError::TooLarge => ConversionError::new(
+            ConversionErrorCode::UnsupportedFormat,
+            "This picture is too large for WebP",
+            "WebP stops at 16,383 pixels on each side. Choose JPEG or PNG, or set a smaller size.",
+        ),
+        WebpEncodeError::Canceled => encode_error("the conversion was canceled"),
+        WebpEncodeError::Failed(reason) => encode_error(reason),
+    })?;
+    let mut writer = open_target(&task.target, cancellation)?;
+    writer
+        .write_all(&encoded)
+        .map_err(|error| encode_error(&error.to_string()))?;
+    finish(writer)
 }
 
 /// Write the same four-entry icon the media-engine plan produces: each size is
 /// contained inside the square and centered on transparent padding.
-fn write_ico(image: &DynamicImage, task: &NativeImageTask) -> Result<(), ConversionError> {
+fn write_ico(
+    image: &DynamicImage,
+    task: &NativeImageTask,
+    cancellation: &CancellationToken,
+) -> Result<(), ConversionError> {
     let mut frames = Vec::with_capacity(ICO_SIZES.len());
     for size in ICO_SIZES {
         let contained = image.resize(size, size, FilterType::Lanczos3).to_rgba8();
@@ -533,9 +832,18 @@ fn write_ico(image: &DynamicImage, task: &NativeImageTask) -> Result<(), Convers
             .map_err(|error| encode_error(&error.to_string()))?;
         frames.push(frame);
     }
-    let writer = BufWriter::new(open_target(&task.target)?);
-    IcoEncoder::new(writer)
+    let mut writer = open_target(&task.target, cancellation)?;
+    IcoEncoder::new(&mut writer)
         .encode_images(&frames)
+        .map_err(|error| encode_error(&error.to_string()))?;
+    finish(writer)
+}
+
+/// Flush explicitly. A buffered writer discards a failed final write when it is
+/// merely dropped, which would let a full disk look like success.
+fn finish(mut writer: impl Write) -> Result<(), ConversionError> {
+    writer
+        .flush()
         .map_err(|error| encode_error(&error.to_string()))
 }
 
@@ -543,15 +851,22 @@ fn write_ico(image: &DynamicImage, task: &NativeImageTask) -> Result<(), Convers
 ///
 /// The path was created exclusively by the output reservation, so this
 /// truncates that owned file instead of creating a new one.
-fn open_target(path: &Path) -> Result<File, ConversionError> {
-    File::create(path).map_err(|error| {
+fn open_target<'a>(
+    path: &Path,
+    cancellation: &'a CancellationToken,
+) -> Result<BufWriter<StoppableWriter<'a, File>>, ConversionError> {
+    let inner = File::create(path).map_err(|error| {
         ConversionError::new(
             ConversionErrorCode::PermissionDenied,
             "Morflo cannot write to this folder",
             "Choose another output folder or update its permissions.",
         )
         .with_details(error.to_string())
-    })
+    })?;
+    Ok(BufWriter::new(StoppableWriter {
+        inner,
+        cancellation,
+    }))
 }
 
 fn flatten(image: &DynamicImage, background: [u8; 3]) -> image::RgbImage {
@@ -594,26 +909,14 @@ pub const PREVIEW_EDGE: u32 = 512;
 /// successful conversion still shows what was produced instead of degrading to
 /// a filename. Blocking work; run it off the async runtime.
 pub fn render_preview_png(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ConversionError> {
-    let image = decode(path)?;
-    let bounded = if image.width() > PREVIEW_EDGE || image.height() > PREVIEW_EDGE {
-        image.resize(PREVIEW_EDGE, PREVIEW_EDGE, FilterType::Lanczos3)
-    } else {
-        image
-    };
-    let rgba = bounded.to_rgba8();
+    let mut image = decode(path)?;
+    if image.pixels.width() > PREVIEW_EDGE || image.pixels.height() > PREVIEW_EDGE {
+        image.pixels = image
+            .pixels
+            .resize(PREVIEW_EDGE, PREVIEW_EDGE, FilterType::Lanczos3);
+    }
     let mut encoded = Vec::new();
-    PngEncoder::new_with_quality(
-        &mut encoded,
-        CompressionType::Default,
-        PngFilterType::Adaptive,
-    )
-    .write_image(
-        rgba.as_raw(),
-        rgba.width(),
-        rgba.height(),
-        ColorType::Rgba8.into(),
-    )
-    .map_err(|error| encode_error(&error.to_string()))?;
+    encode_png(&image, CompressionType::Default, &mut encoded)?;
 
     if encoded.len() > max_bytes {
         return Err(ConversionError::new(
@@ -641,6 +944,7 @@ mod tests {
 
     fn settings(format: OutputFormat) -> ImageSettings {
         ImageSettings {
+            max_output_bytes: None,
             output_format: format,
             quality: Quality::Balanced,
             resize_mode: ResizeMode::Original,
@@ -650,6 +954,7 @@ mod tests {
             background: "#F5F1E8".to_owned(),
             metadata: MetadataPolicy::Remove,
             animation: crate::domain::AnimationPolicy::Ask,
+            incomplete: crate::domain::IncompletePolicy::Ask,
         }
     }
 
@@ -661,6 +966,7 @@ mod tests {
 
     fn task(source: &Path, target: &Path, format: OutputFormat) -> NativeImageTask {
         NativeImageTask {
+            lossy_quality: None,
             source: source.to_path_buf(),
             target: target.to_path_buf(),
             format,
@@ -684,7 +990,11 @@ mod tests {
         );
         let target = reserve(directory.path(), "out.jpg");
 
-        convert(&task(&source, &target, OutputFormat::Jpeg)).expect("native JPEG conversion");
+        convert(
+            &task(&source, &target, OutputFormat::Jpeg),
+            &CancellationToken::new(),
+        )
+        .expect("native JPEG conversion");
 
         let decoded = image::open(&target).expect("decode published JPEG");
         assert_eq!((decoded.width(), decoded.height()), (64, 48));
@@ -702,7 +1012,11 @@ mod tests {
         );
         let target = reserve(directory.path(), "flat.jpg");
 
-        convert(&task(&source, &target, OutputFormat::Jpeg)).expect("native flattening conversion");
+        convert(
+            &task(&source, &target, OutputFormat::Jpeg),
+            &CancellationToken::new(),
+        )
+        .expect("native flattening conversion");
 
         let decoded = image::open(&target)
             .expect("decode flattened JPEG")
@@ -730,7 +1044,11 @@ mod tests {
         );
         let target = reserve(directory.path(), "icon.ico");
 
-        convert(&task(&source, &target, OutputFormat::Ico)).expect("native ICO conversion");
+        convert(
+            &task(&source, &target, OutputFormat::Ico),
+            &CancellationToken::new(),
+        )
+        .expect("native ICO conversion");
 
         let bytes = std::fs::read(&target).expect("read published ICO");
         assert_eq!(&bytes[0..4], &[0, 0, 1, 0], "ICO header");
@@ -757,7 +1075,11 @@ mod tests {
         );
         let target = reserve(directory.path(), "wide.ico");
 
-        convert(&task(&source, &target, OutputFormat::Ico)).expect("native ICO conversion");
+        convert(
+            &task(&source, &target, OutputFormat::Ico),
+            &CancellationToken::new(),
+        )
+        .expect("native ICO conversion");
 
         let icon = image::open(&target)
             .expect("decode published ICO")
@@ -788,7 +1110,7 @@ mod tests {
         resize.settings.resize_mode = ResizeMode::Width;
         resize.settings.width = Some(200);
 
-        convert(&resize).expect("native resize conversion");
+        convert(&resize, &CancellationToken::new()).expect("native resize conversion");
 
         let decoded = image::open(&target).expect("decode resized PNG");
         assert_eq!((decoded.width(), decoded.height()), (200, 100));
@@ -817,6 +1139,146 @@ mod tests {
         let transparent = inspect(&transparent).expect("inspect PNG");
         assert_eq!((transparent.width, transparent.height), (5, 6));
         assert!(transparent.has_alpha);
+    }
+
+    #[test]
+    fn an_opaque_alpha_channel_is_not_transparency() {
+        let directory = tempdir().expect("temporary test directory");
+        let looks = |name: &str, image: DynamicImage| {
+            has_transparent_pixels(&write_source(directory.path(), name, &image))
+        };
+        let opaque = RgbaImage::from_pixel(5, 6, Rgba([9, 9, 9, 255]));
+        let mut faint = opaque.clone();
+        faint.put_pixel(4, 5, Rgba([9, 9, 9, 254]));
+        assert_eq!(
+            looks(
+                "rgb.png",
+                DynamicImage::ImageRgba8(opaque.clone()).to_rgb8().into()
+            ),
+            Some(false)
+        );
+        assert_eq!(looks("opaque.png", opaque.clone().into()), Some(false));
+        assert_eq!(looks("faint.png", faint.clone().into()), Some(true));
+        assert_eq!(
+            looks(
+                "deep.png",
+                DynamicImage::ImageRgba8(faint).to_rgba16().into()
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            looks(
+                "deep-opaque.png",
+                DynamicImage::ImageRgba8(opaque).to_rgba16().into()
+            ),
+            Some(false)
+        );
+
+        // A picture cut short is unknown, never "opaque".
+        let whole = std::fs::read(directory.path().join("opaque.png")).unwrap();
+        let cut = directory.path().join("cut.png");
+        std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+        assert_eq!(has_transparent_pixels(&cut), None);
+    }
+
+    /// An animated PNG whose still picture is opaque and whose frames are not.
+    fn png_with_a_hidden_first_frame() -> Vec<u8> {
+        fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut crc = u32::MAX;
+            for byte in kind.iter().chain(body) {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            let mut out = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&(!crc).to_be_bytes());
+            out
+        }
+        let mut still = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 4, Rgba([9, 9, 9, 255])))
+            .write_to(&mut still, ImageFormat::Png)
+            .unwrap();
+        let still = still.into_inner();
+        let data = still
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .unwrap()
+            - 4;
+        let mut clear = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 4, Rgba([9, 9, 9, 0])))
+            .write_to(&mut clear, ImageFormat::Png)
+            .unwrap();
+        let clear = clear.into_inner();
+        let at = clear
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .unwrap();
+        let length = u32::from_be_bytes(clear[at - 4..at].try_into().unwrap()) as usize;
+        let mut frame = 1_u32.to_be_bytes().to_vec();
+        frame.extend_from_slice(&clear[at + 4..at + 4 + length]);
+        let mut control = Vec::new();
+        for value in [0_u32, 4, 4, 0, 0] {
+            control.extend_from_slice(&value.to_be_bytes());
+        }
+        control.extend_from_slice(&[0, 10, 0, 100, 0, 0]);
+
+        let mut out = still[..data].to_vec();
+        out.extend(chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]));
+        out.extend_from_slice(&still[data..still.len() - 12]);
+        out.extend(chunk(b"fcTL", &control));
+        out.extend(chunk(b"fdAT", &frame));
+        out.extend(chunk(b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn a_picture_that_may_not_be_the_converted_one_stays_unknown() {
+        let directory = tempdir().expect("temporary test directory");
+        let path = directory.path().join("moving.png");
+        std::fs::write(&path, png_with_a_hidden_first_frame()).unwrap();
+        // It does decode, to the opaque still picture nobody asked about.
+        assert_eq!(
+            decode(&path).unwrap().pixels.to_rgba8().get_pixel(0, 0).0[3],
+            255
+        );
+        assert_eq!(has_transparent_pixels(&path), None);
+
+        // The same when the marks are too deep in the file to be seen.
+        let plain = std::fs::read(write_source(
+            directory.path(),
+            "plain.png",
+            &RgbaImage::from_pixel(4, 4, Rgba([9, 9, 9, 255])).into(),
+        ))
+        .unwrap();
+        let mut deep = plain[..33].to_vec();
+        let filler = vec![b'a'; HEADER_SCAN_BYTES];
+        deep.extend_from_slice(&u32::try_from(filler.len()).unwrap().to_be_bytes());
+        deep.extend_from_slice(b"teXt");
+        deep.extend_from_slice(&filler);
+        deep.extend_from_slice(&[0; 4]);
+        deep.extend_from_slice(&plain[33..]);
+        let path = directory.path().join("deep.png");
+        std::fs::write(&path, deep).unwrap();
+        assert_eq!(has_transparent_pixels(&path), None);
+    }
+
+    #[test]
+    fn a_nearly_opaque_float_picture_is_see_through() {
+        let directory = tempdir().expect("temporary test directory");
+        let looks = |name: &str, alpha: f32| {
+            let image = image::Rgba32FImage::from_pixel(3, 3, Rgba([0.5, 0.5, 0.5, alpha]));
+            has_transparent_pixels(&write_source(directory.path(), name, &image.into()))
+        };
+        assert_eq!(looks("faint.tiff", 0.999), Some(true));
+        assert_eq!(looks("opaque.tiff", 1.0), Some(false));
+        assert_eq!(looks("broken.tiff", f32::NAN), Some(true));
     }
 
     #[test]
@@ -922,8 +1384,11 @@ mod tests {
             .expect("write decompression bomb fixture");
         let target = reserve(directory.path(), "bomb.jpg");
 
-        let error = convert(&task(&source, &target, OutputFormat::Jpeg))
-            .expect_err("an oversized declared surface must be refused");
+        let error = convert(
+            &task(&source, &target, OutputFormat::Jpeg),
+            &CancellationToken::new(),
+        )
+        .expect_err("an oversized declared surface must be refused");
 
         assert_eq!(error.code, ConversionErrorCode::UnsupportedFormat);
         let details = error.technical_details.unwrap_or_default();
@@ -970,10 +1435,13 @@ mod tests {
             "source.png",
             &DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([9, 9, 9]))),
         );
-        let target = reserve(directory.path(), "out.webp");
+        let target = reserve(directory.path(), "out.avif");
 
-        let error = convert(&task(&source, &target, OutputFormat::Webp))
-            .expect_err("WebP is not a built-in output");
+        let error = convert(
+            &task(&source, &target, OutputFormat::Avif),
+            &CancellationToken::new(),
+        )
+        .expect_err("AVIF is not a built-in output");
         assert_eq!(error.code, ConversionErrorCode::UnsupportedCodec);
     }
 
@@ -1001,5 +1469,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn profile() -> Vec<u8> {
+        moxcms::ColorProfile::new_display_p3()
+            .encode()
+            .expect("encode a real profile")
+    }
+
+    fn tagged_source(directory: &Path, profile: Vec<u8>) -> PathBuf {
+        let path = directory.join("tagged.png");
+        let image = DecodedImage {
+            pixels: DynamicImage::ImageRgb8(RgbImage::from_pixel(40, 30, Rgb([220, 40, 90]))),
+            icc_profile: Some(profile),
+        };
+        encode_png(
+            &image,
+            CompressionType::Fast,
+            File::create(&path).expect("create tagged source"),
+        )
+        .expect("write tagged source");
+        path
+    }
+
+    #[test]
+    fn a_photo_keeps_its_colour_profile_in_every_photo_format() {
+        let directory = tempdir().expect("temporary test directory");
+        let source = tagged_source(directory.path(), profile());
+        let kept = colours_only(&profile()).expect("a usable profile");
+        for format in [OutputFormat::Png, OutputFormat::Jpeg, OutputFormat::Webp] {
+            let target = reserve(directory.path(), &format!("out.{}", format.extension()));
+            convert(&task(&source, &target, format), &CancellationToken::new())
+                .expect("convert tagged photo");
+            assert_eq!(
+                decode(&target).expect("decode output").icc_profile,
+                Some(kept.clone()),
+                "{format:?} dropped the colour profile"
+            );
+        }
+    }
+
+    #[test]
+    fn an_enormous_enlargement_is_refused_before_it_is_allocated() {
+        let strip = || DynamicImage::ImageRgb8(RgbImage::new(1, 3_000));
+        let directory = tempdir().expect("temporary test directory");
+        let mut settings = task(
+            &directory.path().join("a.png"),
+            &directory.path().join("b.png"),
+            OutputFormat::Png,
+        )
+        .settings;
+        settings.width = Some(1_920);
+        settings.height = Some(1_080);
+        for mode in [ResizeMode::Width, ResizeMode::Cover] {
+            settings.resize_mode = mode;
+            let error = apply_resize(strip(), &settings).expect_err("must be refused");
+            assert_eq!(error.code, ConversionErrorCode::InvalidRequest, "{mode:?}");
+        }
+        settings.resize_mode = ResizeMode::Contain;
+        let fitted = apply_resize(strip(), &settings).expect("a strip can still shrink");
+        assert_eq!(fitted.height(), 1_080);
+    }
+
+    #[test]
+    fn ordinary_sizes_stay_within_the_resize_budget() {
+        within_resize_budget(4_032, (16_128, 12_096)).expect("a phone photo at 400 percent");
+        within_resize_budget(16_000, (15_999, 12_000)).expect("a very large photo made smaller");
+    }
+
+    #[test]
+    fn a_canceled_conversion_says_so_for_every_format() {
+        let directory = tempdir().expect("temporary test directory");
+        let source = tagged_source(directory.path(), profile());
+        let token = CancellationToken::new();
+        token.cancel();
+        for format in NATIVE_OUTPUTS {
+            let target = reserve(directory.path(), &format!("stop.{}", format.extension()));
+            let error =
+                convert(&task(&source, &target, format), &token).expect_err("must not finish");
+            assert_eq!(error.code, ConversionErrorCode::Canceled);
+            assert_eq!(std::fs::metadata(&target).expect("partial").len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_stopped_writer_ends_an_encode_already_in_progress() {
+        let token = CancellationToken::new();
+        let mut sink = Vec::new();
+        let mut writer = StoppableWriter {
+            inner: &mut sink,
+            cancellation: &token,
+        };
+        writer.write_all(b"before").expect("write while active");
+        token.cancel();
+        assert!(writer.write_all(b"after").is_err());
+        assert_eq!(sink, b"before");
     }
 }

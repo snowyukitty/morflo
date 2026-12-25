@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
 import {
+  appPage,
   environmentWithoutInheritedEngine,
   reserveLoopbackPort,
   sha256,
@@ -67,18 +68,13 @@ try {
   const endpoint = `http://127.0.0.1:${port}`;
   const target = await waitForWebViewTarget(endpoint, app);
   browser = await chromium.connectOverCDP(endpoint);
-  const page = browser
-    .contexts()
-    .flatMap((context) => context.pages())
-    .find((candidate) => candidate.url().includes("tauri.localhost"));
-  if (!page) throw new Error("Connected to WebView2, but Morflo's app target was not present.");
+  const page = await appPage(browser);
 
-  await page.getByRole("heading", { name: "Conversion queue" }).waitFor({ timeout: 30_000 });
-  await page.locator(".file-identity strong", { hasText: sourceName }).waitFor();
+  await page.getByRole("heading", { name: sourceName }).waitFor({ timeout: 30_000 });
   const momentStartedAt = performance.now();
-  await page.getByRole("button", { name: /Animated GIF/u }).click();
-  await page.getByRole("group", { name: "GIF start and end range" }).waitFor();
-  const momentFrames = page.locator(".moment-strip.has-frames img");
+  await page.getByRole("button", { name: /^GIF/u }).click();
+  await page.getByRole("slider", { name: "GIF start time" }).waitFor();
+  const momentFrames = page.locator(".moment-strip img");
   await momentFrames.first().waitFor({ timeout: 30_000 });
   const momentStripMs = Math.round(performance.now() - momentStartedAt);
   if ((await momentFrames.count()) !== 7) {
@@ -96,18 +92,18 @@ try {
   await setRangeValue(end, "2.4");
   await page.getByText("2.0 sec selected", { exact: true }).waitFor();
 
-  await page.getByRole("button", { name: "Play selected preview" }).click();
+  await page.getByRole("button", { name: "Play", exact: true }).click();
   const localPreview = page.locator('video[aria-label="Selected video range preview"]');
   await localPreview.waitFor({ timeout: 30_000 });
   await page.waitForFunction(() => {
-    const video = document.querySelector(".video-poster video");
+    const video = document.querySelector(".big-cloth video");
     return video instanceof HTMLVideoElement && video.readyState >= 1 && video.videoWidth > 0;
   });
   await page.screenshot({ path: join(runRoot, "01-native-moments-and-preview.png") });
 
-  await page.getByRole("button", { name: "Convert", exact: true }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   const completed = page.getByRole("button", { name: `Reveal output for ${sourceName}` });
-  const failed = page.locator(".error-panel");
+  const failed = page.locator(".facts [role=alert]");
   const outcome = await Promise.race([
     completed.waitFor({ timeout: 120_000 }).then(() => "completed"),
     failed.waitFor({ timeout: 120_000 }).then(() => "failed"),
@@ -115,19 +111,14 @@ try {
   if (outcome === "failed") {
     await page.screenshot({ path: join(runRoot, "02-native-gif-failed.png") });
     const message = await failed.innerText();
-    const technical = await failed.locator(".error-code code").textContent();
+    const technical = await failed.locator(".fold code").textContent();
     throw new Error(`Native GIF conversion failed: ${message}\n${technical ?? ""}`);
   }
   await waitForFile(convertedOutput, 15_000);
-  const receiptHeading = page.getByRole("heading", { name: "Your GIF is ready" });
-  await receiptHeading.waitFor();
-  const outputPreview = page.locator(".result-preview.has-preview img");
-  await outputPreview.waitFor({ timeout: 30_000 });
-  const outputPreviewDecoded = await outputPreview.evaluate(
-    (image) => image instanceof HTMLImageElement && image.naturalWidth > 0,
-  );
-  if (!outputPreviewDecoded) throw new Error("The completed GIF preview did not decode.");
-  const receiptText = await page.locator(".completion-panel").innerText();
+  const saved = page.getByRole("region", { name: "Saved" });
+  await saved.waitFor();
+  await saved.getByText(/^GIF · /).waitFor();
+  const receiptText = await saved.innerText();
   await page.screenshot({ path: join(runRoot, "02-native-gif-converted.png") });
 
   const sourceHashAfter = await sha256(sourcePath);
@@ -179,9 +170,7 @@ try {
     convertedOutput,
     outputBytes: (await stat(convertedOutput)).size,
     outputProbe,
-    receiptHeading: await receiptHeading.textContent(),
     receiptText,
-    outputPreviewDecoded,
     partialOutputsRemaining: leftovers.length,
     elapsedMs: Math.round(performance.now() - startedAt),
     screenshots: [

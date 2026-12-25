@@ -36,6 +36,7 @@ $reviewedStageRoot = [IO.Path]::GetFullPath((Join-Path $targetRoot "reviewed-eng
 $reviewedStageBundle = [IO.Path]::GetFullPath((Join-Path $reviewedStageRoot "engines"))
 $reviewedConfig = [IO.Path]::GetFullPath((Join-Path $reviewedStageRoot "tauri.reviewed-engine.json"))
 $previousCargoTarget = $env:CARGO_TARGET_DIR
+$previousRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $previousManifestPin = $env:MORFLO_REVIEWED_ENGINE_MANIFEST_SHA256
 $timer = [Diagnostics.Stopwatch]::StartNew()
 
@@ -115,6 +116,20 @@ try {
     # Keep the recovery boundary deterministic even when a parent shell defines
     # a different Cargo target directory.
     $env:CARGO_TARGET_DIR = $targetRoot
+
+    # Panic messages name source files. The app should not carry the folders of the
+    # computer that built it.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME ".rustup" }
+    $remaps = @(
+        "--remap-path-prefix=$([IO.Path]::GetFullPath($rustupHome))=rustup",
+        "--remap-path-prefix=$([IO.Path]::GetFullPath($cargoHome))=cargo",
+        "--remap-path-prefix=$([IO.Path]::GetFullPath($repoRoot))=morflo"
+    )
+    # Cargo ignores RUSTFLAGS once the encoded form is set, so carry it over.
+    $given = if ($previousRustFlags) { $previousRustFlags -split [char]0x1f } else { $env:RUSTFLAGS -split "\s+" }
+    $given = @($given | Where-Object { $_ })
+    $env:CARGO_ENCODED_RUSTFLAGS = @($given + $remaps) -join [char]0x1f
 
     $hasReviewedDirectory = -not [string]::IsNullOrWhiteSpace($ReviewedEngineDir)
     $hasExpectedDigest = -not [string]::IsNullOrWhiteSpace($ExpectedManifestSha256)
@@ -237,6 +252,12 @@ finally {
     }
     else {
         $env:CARGO_TARGET_DIR = $previousCargoTarget
+    }
+    if ($null -eq $previousRustFlags) {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousRustFlags
     }
     if ($null -eq $previousManifestPin) {
         Remove-Item Env:MORFLO_REVIEWED_ENGINE_MANIFEST_SHA256 -ErrorAction SilentlyContinue

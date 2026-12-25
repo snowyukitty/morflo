@@ -1,2 +1,8 @@
 minimumReleaseAgeExclude:
   - lucide-react@1.37.0
+# Patched versions of packages that only the development tools use.
+overrides:
+  cross-spawn@7: ^7.1.1
+  parse5@8: ^8.1.1
+  semver@6: ^6.3.2
+  semver@7: ^7.8.6

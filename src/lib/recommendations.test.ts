@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import { demoCapabilities, missingDemoCapabilities, nativeDemoCapabilities } from "./demo";
 import { imageOutcomeSettings, recommendedImageOutput } from "./recommendations";
+import { filledWith, isSeeThrough } from "./transparency";
 import type { ImageSettings } from "../types";
 
 const settings: ImageSettings = {
@@ -13,14 +14,21 @@ const settings: ImageSettings = {
   background: "#FFFFFF",
   metadata: "preserve",
   animation: "ask",
+  incomplete: "ask",
 };
 
 const photo = { extension: "jpg", hasAlpha: false, width: 4032, height: 3024 };
 const alpha = { extension: "png", hasAlpha: true, width: 640, height: 420 };
 
+// Reading WebP is common; writing it is not something to assume.
+const withoutWebp = {
+  ...nativeDemoCapabilities,
+  outputs: nativeDemoCapabilities.outputs.filter((output) => output.format !== "webp"),
+};
+
 describe("capability-aware image recommendations", () => {
   test("keeps verified media-engine recommendations", () => {
-    expect(recommendedImageOutput(alpha, demoCapabilities)).toBe("jpeg");
+    expect(recommendedImageOutput(alpha, demoCapabilities)).toBe("png");
     expect(recommendedImageOutput(photo, demoCapabilities)).toBe("webp");
     expect(
       recommendedImageOutput({ extension: ".WEBP", hasAlpha: true }, demoCapabilities),
@@ -28,12 +36,27 @@ describe("capability-aware image recommendations", () => {
   });
 
   test("offers working defaults on a computer without FFmpeg", () => {
-    expect(recommendedImageOutput(photo, nativeDemoCapabilities)).toBe("jpeg");
+    expect(recommendedImageOutput(photo, nativeDemoCapabilities)).toBe("webp");
+    expect(recommendedImageOutput(photo, withoutWebp)).toBe("jpeg");
+    expect(recommendedImageOutput({ extension: "tiff", hasAlpha: true }, withoutWebp)).toBe(
+      "png",
+    );
+    expect(recommendedImageOutput({ extension: "avif", hasAlpha: false }, withoutWebp)).toBe(
+      "jpeg",
+    );
+  });
+
+  test("keeps only real transparency, and trusts the channel when nobody could look", () => {
+    const png = (transparent?: boolean) =>
+      recommendedImageOutput(
+        { extension: "png", hasAlpha: true, transparent },
+        demoCapabilities,
+      );
+    expect(png(true)).toBe("png");
+    expect(png(false)).toBe("jpeg");
+    expect(png()).toBe("png");
     expect(
-      recommendedImageOutput({ extension: "tiff", hasAlpha: true }, nativeDemoCapabilities),
-    ).toBe("png");
-    expect(
-      recommendedImageOutput({ extension: "avif", hasAlpha: false }, nativeDemoCapabilities),
+      recommendedImageOutput({ extension: "png", hasAlpha: false }, demoCapabilities),
     ).toBe("jpeg");
   });
 
@@ -44,7 +67,7 @@ describe("capability-aware image recommendations", () => {
         ...nativeDemoCapabilities,
         outputs: [{ format: "jpeg", available: true }],
       }),
-    ).toBe("jpeg");
+    ).toBeUndefined();
     expect(
       recommendedImageOutput(
         { extension: "tiff", hasAlpha: true },
@@ -65,6 +88,7 @@ describe("image outcomes", () => {
       height: 1920,
       metadata: "preserve",
       animation: "ask",
+      incomplete: "ask",
       background: "#FFFFFF",
     });
     expect(settings.resizeMode).toBe("cover");
@@ -84,9 +108,12 @@ describe("image outcomes", () => {
     expect(
       imageOutcomeSettings("smaller", photo, settings, nativeDemoCapabilities),
     ).toMatchObject({ outputFormat: "jpeg", quality: "smaller", resizeMode: "original" });
+    expect(imageOutcomeSettings("smaller", alpha, settings, withoutWebp)?.outputFormat).toBe(
+      "png",
+    );
     expect(
       imageOutcomeSettings("smaller", alpha, settings, nativeDemoCapabilities)?.outputFormat,
-    ).toBe("png");
+    ).toBe("webp");
     expect(
       imageOutcomeSettings("smaller", alpha, settings, demoCapabilities)?.outputFormat,
     ).toBe("webp");
@@ -104,4 +131,12 @@ describe("image outcomes", () => {
       imageOutcomeSettings("share", photo, settings, missingDemoCapabilities),
     ).toBeUndefined();
   });
+});
+
+test("a picture nobody could look at is treated as see-through", () => {
+  const unknown = { extension: "png", hasAlpha: undefined };
+  expect(isSeeThrough(unknown)).toBe(true);
+  expect(recommendedImageOutput(unknown, demoCapabilities)).toBe("png");
+  expect(filledWith(unknown, { outputFormat: "jpeg", background: "#fff" })).toBe("#fff");
+  expect(isSeeThrough({ hasAlpha: false })).toBe(false);
 });

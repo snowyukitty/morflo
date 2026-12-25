@@ -4,6 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 
 import {
+  appPage,
   environmentWithoutInheritedEngine,
   processIdsForExecutable,
   reserveLoopbackPort,
@@ -13,8 +14,14 @@ import {
 } from "./lib/native-windows.mjs";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
-const defaultApp = resolve(process.env.LOCALAPPDATA ?? "", "Morflo", "morflo.exe");
-const appPath = resolve(process.env.MORFLO_INSTALLED_APP ?? defaultApp);
+// Never guess: the installed Morflo is somebody's own, with their settings.
+if (!process.env.MORFLO_NATIVE_APP) {
+  process.stderr.write(
+    "Name the Morflo to test in MORFLO_NATIVE_APP, for example src-tauri/target/isolated/release/morflo.exe. Nothing was started.\n",
+  );
+  process.exit(1);
+}
+const appPath = resolve(process.env.MORFLO_NATIVE_APP);
 const imageFixture = resolve(repositoryRoot, "fixtures", "generated", "transparent-grid.png");
 const videoFixture = resolve(repositoryRoot, "fixtures", "generated", "portrait-phone.mov");
 const relativeFixture = resolve(
@@ -79,13 +86,9 @@ try {
   const endpoint = `http://127.0.0.1:${port}`;
   const target = await waitForWebViewTarget(endpoint, app);
   browser = await chromium.connectOverCDP(endpoint);
-  const page = browser
-    .contexts()
-    .flatMap((context) => context.pages())
-    .find((candidate) => candidate.url().includes("tauri.localhost"));
-  if (!page) throw new Error("Connected to WebView2, but Morflo's app target was not present.");
+  const page = await appPage(browser);
 
-  await page.getByRole("heading", { name: "Files in. Better formats out." }).waitFor();
+  await page.getByRole("heading", { name: "Hang a picture here" }).waitFor();
   await page.screenshot({ path: join(runRoot, "01-native-empty.png") });
 
   const firstArrivalStarted = performance.now();
@@ -104,9 +107,9 @@ try {
   if (secondExitCode !== 0) {
     throw new Error(`The second Morflo instance exited with code ${secondExitCode}.`);
   }
-  await page.getByRole("heading", { name: "Conversion queue" }).waitFor({ timeout: 30_000 });
-  await page.locator(".file-identity strong", { hasText: imageName }).waitFor();
-  await page.locator(".file-identity strong", { hasText: videoName }).waitFor();
+  await page.getByRole("heading", { name: imageName }).waitFor({ timeout: 30_000 });
+  await page.getByRole("button", { name: "See all 2", exact: true }).click();
+  await page.locator(".file-row", { hasText: videoName }).waitFor();
   await page.getByRole("button", { name: "All files 2", exact: true }).waitFor();
   const firstArrivalMs = Math.round(performance.now() - firstArrivalStarted);
   await page.screenshot({ path: join(runRoot, "02-native-open-with-joined.png") });
@@ -126,10 +129,14 @@ try {
   if (relativeExitCode !== 0) {
     throw new Error(`The relative-path Morflo instance exited with code ${relativeExitCode}.`);
   }
+  // What just arrived is on the line; the others are one step away.
+  await page.getByRole("heading", { name: relativeName }).waitFor();
+  await page.getByRole("button", { name: "See all 3", exact: true }).click();
   const relativeRow = page.locator(".file-row", { hasText: relativeName });
-  await relativeRow.locator(".ledger-source .file-identity strong").waitFor();
   await page.getByRole("button", { name: "All files 3", exact: true }).waitFor();
-  const relativeOutput = (await relativeRow.locator(".target-format").textContent())?.trim();
+  const relativeOutput = (await relativeRow.locator(".file-reason").textContent())
+    ?.split(" · ")
+    .at(0);
   if (relativeOutput !== "PNG") {
     throw new Error(`Transparent WebP should recommend PNG, received: ${relativeOutput}`);
   }
@@ -137,9 +144,7 @@ try {
 
   const appProcessIds = processIdsForExecutable(appPath);
   if (appProcessIds.length !== 1 || appProcessIds[0] !== app.pid) {
-    throw new Error(
-      `Expected one installed Morflo process, found: ${appProcessIds.join(", ")}`,
-    );
+    throw new Error(`Expected one Morflo process, found: ${appProcessIds.join(", ")}`);
   }
   const appTargets = (
     await fetch(`${endpoint}/json/list`).then((response) => response.json())
@@ -158,7 +163,7 @@ try {
   }
 
   const result = {
-    environment: "Windows 11 x64; installed Tauri WebView2; real second-process handoff",
+    environment: "Windows 11 x64; Tauri WebView2; real second-process handoff",
     appPath,
     inheritedEnginePathEntriesRemoved: removedEngineDirectoryCount,
     journey:

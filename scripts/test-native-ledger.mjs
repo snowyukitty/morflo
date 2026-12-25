@@ -45,18 +45,21 @@ try {
       .find((p) => p.url().includes("tauri.localhost"));
   await expect.poll(() => Boolean(findPage()), { timeout: 15000 }).toBe(true);
   const page = findPage();
+  await page.getByRole("button", { name: "See all 21", exact: true }).click();
   await expect(page.locator(".file-row")).toHaveCount(21);
   await expect(page.locator(".file-row.status-failed")).toHaveCount(1);
   await page.getByRole("button", { name: "Select all", exact: true }).click();
   await page.getByRole("button", { name: "Easy to share", exact: true }).click();
   await page.screenshot({ path: join(runRoot, "20-queued.png") });
   // Simulate a removable/moved file after inspection. Restore it for recovery.
-  await rename(sources[1], `${sources[1]}.held`);
-  await rename(sources[4], `${sources[4]}.held`);
-  await page.getByRole("button", { name: "Convert 20 files", exact: true }).click();
+  // Windows refuses while the app is reading the file to weigh it, so wait a turn.
+  for (const source of [sources[1], sources[4]]) {
+    await expect(() => rename(source, `${source}.held`)).toPass({ timeout: 20_000 });
+  }
+  await page.getByRole("button", { name: /^Save 20 files/ }).click();
   await expect(page.locator(".file-row.status-succeeded")).toHaveCount(18, { timeout: 120000 });
   await expect(page.locator(".file-row.status-failed")).toHaveCount(3);
-  await expect(page.locator(".ledger-total")).toContainText("18 of 21 files measured");
+  await expect(page.locator(".ledger-total")).toContainText("18 of 21 saved");
   const existingOutputs = (await readdir(runRoot)).filter((name) => name.endsWith(".jpg"));
   if (existingOutputs.length !== 18) throw new Error("Expected exactly 18 successful outputs");
   const outputHashes = await Promise.all(
@@ -65,7 +68,7 @@ try {
   await page.getByRole("button", { name: "Needs attention 3", exact: true }).click();
   await page.getByRole("button", { name: "Select shown", exact: true }).click();
   await expect(page.locator(".file-row")).toHaveCount(3);
-  await expect(page.locator(".ledger-total")).toContainText("18 of 21 files measured");
+  await expect(page.locator(".ledger-total")).toContainText("18 of 21 saved");
   await page.screenshot({ path: join(runRoot, "18-success-3-needing-attention.png") });
   await rename(`${sources[1]}.held`, sources[1]);
   await rename(`${sources[4]}.held`, sources[4]);
@@ -76,10 +79,13 @@ try {
   await expect(page.locator(".file-row.status-succeeded")).toHaveCount(18);
   await expect(page.locator(".file-row.status-failed")).toHaveCount(1);
   for (const row of await page.locator(".file-row.is-selected").all())
-    await expect(row).toContainText("Fit within 1920 × 1920");
-  await page.getByRole("button", { name: "Convert 2 files", exact: true }).click();
+    await expect(row.locator(".file-reason")).toHaveAttribute(
+      "title",
+      /Fit within 1920 × 1920/,
+    );
+  await page.getByRole("button", { name: /^Save 2 files/ }).click();
   await expect(page.locator(".file-row.status-succeeded")).toHaveCount(20, { timeout: 120000 });
-  await expect(page.locator(".ledger-total")).toContainText("20 of 21 files measured");
+  await expect(page.locator(".ledger-total")).toContainText("20 of 21 saved");
   if ((await sha256(damagedSource)) !== damagedHash) throw new Error("Damaged source changed");
   if (JSON.stringify(originalHashes) !== JSON.stringify(await Promise.all(sources.map(sha256))))
     throw new Error("Originals changed");
@@ -94,7 +100,7 @@ try {
     )
   )
     throw new Error("Recovery changed an already completed output");
-  await page.getByRole("button", { name: "Completed 20", exact: true }).click();
+  await page.getByRole("button", { name: "Saved 20", exact: true }).click();
   await expect(page.locator(".file-row")).toHaveCount(20);
   await page.screenshot({ path: join(runRoot, "20-recovered.png") });
   await writeFile(
@@ -120,7 +126,7 @@ try {
       2,
     ),
   );
-  await page.getByRole("button", { name: "Clear queue", exact: true }).click();
+  await page.getByRole("button", { name: "Clear the line", exact: true }).click();
   const animated = join(runRoot, "Animation choice.png");
   await copyFile(resolve("fixtures/generated/animated-input.png"), animated);
   const animatedHash = await sha256(animated);
@@ -133,17 +139,16 @@ try {
     intake.on("error", reject);
     intake.on("exit", resolveExit);
   });
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  const useFirst = page.getByRole("button", { name: "Use the first frame", exact: true });
   await expect(page.getByText("This image is animated", { exact: true })).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: "Use the first frame" })).not.toBeChecked();
-  await page.getByRole("button", { name: "Convert", exact: true }).click();
-  await expect(page.locator(".file-row.status-failed")).toHaveCount(1);
-  await page
-    .locator(".file-row")
-    .getByRole("button", { name: /^Retry / })
-    .click();
-  await page.getByRole("checkbox", { name: "Use the first frame" }).check();
-  await page.getByRole("button", { name: "Convert", exact: true }).click();
-  await expect(page.locator(".file-row.status-succeeded")).toHaveCount(1, { timeout: 60000 });
+  await expect(useFirst).toBeVisible();
+  await save.click();
+  await page.getByRole("alert").getByRole("button", { name: "Try again" }).click();
+  await useFirst.click();
+  await expect(useFirst).toHaveCount(0);
+  await save.click();
+  await expect(page.getByRole("region", { name: "Saved" })).toBeVisible({ timeout: 60000 });
   if ((await sha256(animated)) !== animatedHash) throw new Error("Animated original changed");
   await page.screenshot({ path: join(runRoot, "animation-explicit-first-frame.png") });
   await writeFile(

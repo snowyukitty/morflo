@@ -45,7 +45,9 @@ flowchart LR
 6. **Scheduling** owns queued/probing/ready/running/succeeded/failed/canceled transitions and resource permits.
 7. **Execution** launches only discovered `ffmpeg`/`ffprobe` and explicit platform reveal/termination tools with argument arrays—never through a shell. Media-engine children receive a sanitized environment without inherited search paths, homes, credentials, proxies, or dynamic-loader overrides.
 8. **Progress** consumes FFmpeg `-progress pipe:1`; unknown phases are indeterminate rather than fabricated.
-9. **Output safety** reserves a collision-safe target, writes a recognizable partial with a valid media extension, probes the result, then renames within the same destination directory. The successful event carries a typed `OutputSummary` derived from that probe—never an output path or frontend estimate.
+9. **Output safety** reserves a collision-safe target, writes a recognizable partial with a valid media extension, probes the result, then renames within the same destination directory. Optional per-file byte limits are validated in Rust, measured between bounded quality/bitrate attempts, and checked again before publication. Cancellation is observed before finalization. An oversized result is never published. The successful event carries a typed `OutputSummary` derived from that probe—never an output path or frontend estimate.
+   A preview runs the same plan, engine and probe into a private temporary folder
+   and can never be published. See [ADR 0008](decisions/0008-libwebp-and-measured-previews.md).
 10. **Temporary management** journals only active partial paths. Clean completion removes entries; crash recovery deletes only validated Morflo-owned partial names.
 11. **Settings** are schema-versioned and contain preferences, never queue history or file paths by default.
 12. **Presentation** receives only typed, minimum-necessary metadata and bounded local preview data. Engine source is one of Reviewed bundled engine, Development engine, Session engine, System engine, or Unavailable; manifest/build/legal detail stays inside collapsed Technical details. Output preview commands resolve paths only through the job manager, re-probe the result, reject non-regular/symlink targets, and cap decode time, dimensions, and returned bytes. Source preview commands resolve a session-owned job identifier in Rust; the GIF moment strip returns exactly seven 160×90 JPEG frames, caps each frame at 256 KiB, permits at most two lightweight samplers, and applies one 20-second overall deadline. A failed strip never disables conversion.
@@ -65,6 +67,12 @@ trusted Rust/IPC boundary.
 Any active state may move to `failed`; queued or running work may move to `canceled`. Retry creates a new execution attempt from the validated spec instead of mutating terminal history.
 
 GIF work reports `Preparing palette → Encoding → Finalizing`. Image and video work report `Inspecting → Encoding → Finalizing`. Percent is emitted only when duration/frame evidence exists.
+
+Size-limited image/video work reports `Fitting size → Finalizing`. Its progress
+stays indeterminate because one complete encode may still exceed the limit and
+require another attempt. JPEG/WebP/AVIF make at most seven attempts, PNG/ICO one,
+and MP4/WebM four. Video budgets reserve estimated container overhead and count
+every mapped audio track; bitrate estimates never replace measured byte checks.
 
 ## Platform strategy
 

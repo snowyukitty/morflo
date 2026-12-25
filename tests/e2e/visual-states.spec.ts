@@ -25,6 +25,11 @@ async function settle(page: Page, query: string): Promise<void> {
   await page.waitForTimeout(260);
 }
 
+const openLabel = async (page: Page, name = "Change…") => {
+  await page.getByRole("button", { name, exact: true }).click();
+  return page.getByRole("dialog", { name: "Your own way" });
+};
+
 test.beforeAll(async () => {
   await mkdir(screenshotRoot, { recursive: true });
 });
@@ -45,7 +50,6 @@ const productStates = [
     query: "demo=gif&theme=light",
     width: 780,
     height: 620,
-    scrollInspector: true,
   },
   {
     name: "completed-1440x900",
@@ -55,7 +59,7 @@ const productStates = [
   },
   {
     name: "partial-completion-1280x800",
-    query: "demo=partial&selection=all&theme=light",
+    query: "demo=partial&screen=all&theme=light",
     width: 1280,
     height: 800,
   },
@@ -97,13 +101,6 @@ const productStates = [
     query: "demo=complete&theme=light",
     width: 780,
     height: 620,
-    scrollInspector: true,
-  },
-  {
-    name: "design-directions-1440x900",
-    query: "study=design&theme=light",
-    width: 1440,
-    height: 900,
   },
 ] as const;
 
@@ -111,9 +108,6 @@ for (const state of productStates) {
   test(`captures ${state.name}`, async ({ page }) => {
     await page.setViewportSize({ width: state.width, height: state.height });
     await settle(page, state.query);
-    if ("scrollInspector" in state) {
-      await page.locator(".inspector").scrollIntoViewIfNeeded();
-    }
     await page.screenshot({ path: resolve(screenshotRoot, `${state.name}.png`) });
   });
 }
@@ -144,6 +138,10 @@ test("has no serious browser accessibility violations", async ({ page }) => {
   for (const query of [
     "demo=empty&theme=light",
     "demo=queue&theme=light",
+    "demo=queue&theme=dark",
+    "demo=queue&panel=label&theme=dark",
+    "demo=recovery&screen=all&theme=light",
+    "demo=recovery&screen=all&theme=dark",
     "demo=gif&theme=dark",
     "demo=error&theme=light",
     "demo=complete&theme=dark",
@@ -170,13 +168,11 @@ test("has no serious browser accessibility violations", async ({ page }) => {
 test("presents measured individual and batch outcomes", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await settle(page, "demo=complete&theme=light");
-  await expect(page.getByRole("heading", { name: "Your MP4 is ready" })).toBeVisible();
-  await expect(page.getByText("61% smaller")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Saved" })).toContainText("61% lighter");
 
-  await settle(page, "demo=partial&theme=light");
-  await page.getByRole("button", { name: "Select all" }).click();
-  await expect(page.getByRole("heading", { name: "1 of 2 outputs is ready" })).toBeVisible();
-  await expect(page.getByText("1 needs attention")).toBeVisible();
+  await settle(page, "demo=partial&screen=all&theme=light");
+  await expect(page.locator(".ledger-total")).toContainText("1 of 2 saved");
+  await expect(page.getByRole("button", { name: "Needs attention 1" })).toBeVisible();
 });
 
 test("offers image outcomes without an external engine at desktop and minimum sizes", async ({
@@ -186,31 +182,128 @@ test("offers image outcomes without an external engine at desktop and minimum si
     for (const width of [1280, 780]) {
       await page.setViewportSize({ width, height: width === 780 ? 620 : 800 });
       await settle(page, `demo=engine-native&theme=${theme}`);
-      await page.getByRole("button", { name: "Smaller file", exact: true }).click();
-      await page.locator(".manual-settings > summary").click();
-      await expect(
-        page.getByRole("button", { name: "PNG. Keeps transparency" }),
-      ).toHaveAttribute("aria-pressed", "true");
-      await expect(page.getByText("PNG · Keeps transparency · Size may grow")).toBeVisible();
-      await page.getByText("O'Reilly cup.jpg", { exact: true }).click();
-      await expect(page.getByRole("button", { name: "JPEG. Easy to share" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      await expect(
-        page.getByRole("button", { name: "WebP. Smaller web image" }),
-      ).toBeDisabled();
-      const share = page.getByRole("button", { name: "Easy to share", exact: true });
+      await page.getByRole("radio", { name: /^Keep full size/ }).click();
+      const webp = page.getByRole("button", { name: "WebP. Smaller web image" });
+      await openLabel(page);
+      await expect(webp).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("Escape");
+      await page.getByRole("button", { name: "Inspect O'Reilly jumper.jpg" }).click();
+      await openLabel(page);
+      await expect(webp).toHaveAttribute("aria-pressed", "true");
+      await expect(page.getByRole("button", { name: /^AVIF/ })).toBeDisabled();
+      await page.keyboard.press("Escape");
+      const share = page.getByRole("radio", { name: /^Easy to share/ });
       await share.focus();
       await page.keyboard.press("Enter");
-      await expect(share).toHaveAttribute("aria-pressed", "true");
+      await expect(share).toHaveAttribute("aria-checked", "true");
+      await openLabel(page);
       await expect(page.getByLabel("Resize mode")).toHaveValue("contain");
       await expect(page.getByLabel(/^Width/)).toHaveValue("1920");
-      await share.scrollIntoViewIfNeeded();
+      await page.keyboard.press("Escape");
       await page.screenshot({
         path: resolve(screenshotRoot, `image-sharing-${theme}-${width}.png`),
       });
     }
+  }
+});
+
+test("compares the original and the result with a pointer or the keyboard", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 780, height: 620 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await settle(page, "demo=queue&theme=light");
+  await page.getByRole("radio", { name: /^Easy to share/ }).click();
+  const slider = page.getByRole("slider", { name: "Compare original and result" });
+  await expect(slider).toHaveAttribute("aria-valuetext", "50% original, 50% result");
+
+  // The cloth hugs a 3:4 picture, so the peg never crosses empty space.
+  const cloth = await page.locator(".big-cloth").boundingBox();
+  if (!cloth) throw new Error("The comparison was not measurable.");
+  const [width, height] = [cloth.width - 24, cloth.height - 24];
+  expect(width / height).toBeCloseTo(0.75, 1);
+
+  const plumb = page.locator(".plumb i");
+  const box = await slider.boundingBox();
+  if (!box) throw new Error("The slider was not measurable.");
+  await slider.click({ position: { x: 8 + width * 0.25, y: box.height / 2 } });
+  const line = await plumb.boundingBox();
+  if (!line) throw new Error("The peg was not measurable.");
+  expect(Math.abs(line.x + line.width / 2 - (cloth.x + 12 + width * 0.25))).toBeLessThan(3);
+
+  // The checks of the untouched original end where the peg hangs, and the flat
+  // colour behind the JPEG begins there.
+  for (const percent of [25, 75]) {
+    await slider.fill(String(percent));
+    const screenshot = `data:image/png;base64,${(await page.screenshot()).toString("base64")}`;
+    const seam = cloth.x + 12 + (width * percent) / 100;
+    const shades = await page.evaluate(
+      async ({ source, seam, top, tall }) => {
+        const image = new Image();
+        image.src = source;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext("2d");
+        context?.drawImage(image, 0, 0);
+        return [-5, 5].map((step) => {
+          let checked = 0;
+          for (let y = 0; y < tall; y += 1) {
+            const { data } = context?.getImageData(Math.round(seam + step), top + y, 1, 1) ?? {
+              data: [],
+            };
+            const colour = Array.from(data).slice(0, 3).join();
+            if (colour === "191,226,248" || colour === "234,246,254") checked += 1;
+          }
+          return checked;
+        });
+      },
+      { source: screenshot, seam, top: Math.round(cloth.y + 14), tall: Math.floor(height) },
+    );
+    expect(shades[0], `original at ${percent}%`).toBeGreaterThan(20);
+    expect(shades[1], `result at ${percent}%`).toBe(0);
+  }
+
+  await slider.press("End");
+  await expect(slider).toHaveAttribute("aria-valuetext", "100% original, 0% result");
+  await expect(page.locator(".side.is-right")).toBeHidden();
+
+  const facts = page.getByRole("region", { name: "Result" });
+  await facts.getByRole("button", { name: "Check the lint" }).click();
+  await expect(page.locator(".side.is-right")).toHaveText("Lint");
+  await facts.getByRole("button", { name: "Up close" }).click();
+  await expect(facts).toContainText("pixel for pixel");
+});
+
+test("keeps queue rows in reach in a narrow, tall window", async ({ page }) => {
+  for (const [width, height] of [
+    [960, 1200],
+    [1080, 1920],
+    [780, 620],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await settle(page, "demo=queue&screen=all&theme=light");
+    const list = await page.locator(".file-list").boundingBox();
+    expect(list?.height ?? 0, `${width}x${height}`).toBeGreaterThan(214);
+    await page.getByRole("checkbox", { name: "Select O'Reilly jumper.jpg" }).click();
+  }
+});
+
+test("keeps the GIF choices clear of the film in a low window", async ({ page }) => {
+  for (const [width, height] of [
+    [780, 620],
+    [1000, 700],
+    [1200, 750],
+    [1920, 770],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await settle(page, "demo=gif&theme=light");
+    const film = await page.locator(".moment-frame").first().boundingBox();
+    const choices = await page.locator(".moment-choices").boundingBox();
+    if (!film || !choices) throw new Error("The GIF band was not measurable.");
+    expect(choices.y).toBeGreaterThanOrEqual(film.y + film.height);
+    expect(choices.y + choices.height).toBeLessThanOrEqual(height);
   }
 });
 
@@ -239,7 +332,7 @@ test("keeps the completed-output action reachable at the minimum window size", a
 }) => {
   await page.setViewportSize({ width: 780, height: 620 });
   await settle(page, "demo=complete&theme=light");
-  const reveal = page.getByRole("button", { name: "Reveal in folder" });
+  const reveal = page.getByRole("button", { name: /^Reveal output for/ });
   await reveal.scrollIntoViewIfNeeded();
   await expect(reveal).toBeVisible();
   await expect(reveal).toBeEnabled();
@@ -251,7 +344,7 @@ test("remains operable at 200 percent text zoom", async ({ page }) => {
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "200%";
   });
-  await expect(page.getByRole("button", { name: "Convert 3 files" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Save 3 files/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /add files/i })).toBeVisible();
 });
 
@@ -264,8 +357,8 @@ test("ledger keeps facts and recovery actions reachable across window sizes", as
         width,
         height: width === 1280 ? 800 : width === 960 ? 640 : 620,
       });
-      await settle(page, `demo=partial&theme=${theme}`);
-      await expect(page.locator(".ledger-total")).toContainText("1 of 2 files measured");
+      await settle(page, `demo=partial&screen=all&theme=${theme}`);
+      await expect(page.locator(".ledger-total")).toContainText("1 of 2 saved");
       await expect(page.getByRole("button", { name: /^Reveal output for/ })).toBeVisible();
       const retry = page.getByRole("button", { name: /^Retry / });
       await retry.scrollIntoViewIfNeeded();
@@ -277,10 +370,6 @@ test("ledger keeps facts and recovery actions reachable across window sizes", as
           .locator(".file-list")
           .evaluate((node) => node.scrollWidth <= node.clientWidth + 1),
       ).toBe(true);
-      await page.getByRole("button", { name: "Hide file settings" }).click();
-      await expect(page.locator(".inspector")).toHaveCount(0);
-      await page.getByRole("button", { name: "Show file settings" }).click();
-      await expect(page.locator(".inspector")).toHaveCount(1);
     }
   }
 });
@@ -288,27 +377,25 @@ test("ledger keeps facts and recovery actions reachable across window sizes", as
 test("unavailable video offers setup and preserves a recoverable source", async ({ page }) => {
   await page.setViewportSize({ width: 960, height: 640 });
   await settle(page, "demo=video-unavailable&theme=light");
-  await expect(
-    page.getByRole("heading", { name: "Video needs a local media engine" }),
-  ).toBeVisible();
-  await expect(page.locator(".file-row")).toContainText("No output created");
-  await page.getByRole("button", { name: "Set up video conversion" }).click();
+  await expect(page.getByRole("alert")).toContainText("This file needs FFmpeg");
+  await expect(page.getByRole("alert")).toContainText("Nothing was saved");
+  await page.getByRole("button", { name: "How to add FFmpeg" }).click();
   await expect(page.getByRole("dialog", { name: "Conversion engine" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("button", { name: "Set up video conversion" })).toBeFocused();
+  await expect(page.getByRole("button", { name: "How to add FFmpeg" })).toBeFocused();
 });
 
 test("twenty-file ledger retains keyboard selection and all queue actions", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 960, height: 640 });
-  await settle(page, "demo=batch&theme=dark");
+  await settle(page, "demo=batch&screen=all&theme=dark");
   await expect(page.locator(".file-row")).toHaveCount(20);
   const last = page.locator(".file-row").last().getByRole("checkbox");
   await last.focus();
   await page.keyboard.press("Space");
   await expect(last).toBeChecked();
-  await expect(page.getByRole("button", { name: "Convert 20 files" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Save 20 files/ })).toBeVisible();
   await page.screenshot({ path: resolve(screenshotRoot, "ledger-20-dark-960.png") });
 });
 
@@ -316,7 +403,7 @@ test("filtered batch recovery keeps successful receipts and prepares only unfini
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
-  await settle(page, "demo=recovery&theme=light&selection=all");
+  await settle(page, "demo=recovery&screen=all&theme=light&selection=all");
   const total = (await page.locator(".ledger-total").textContent()) ?? "";
   const attention = page.getByRole("button", { name: "Needs attention 2", exact: true });
   await attention.focus();
@@ -324,7 +411,7 @@ test("filtered batch recovery keeps successful receipts and prepares only unfini
   await expect(attention).toHaveAttribute("aria-pressed", "true");
   await expect(attention).toBeFocused();
   await expect(page.locator(".file-row")).toHaveCount(2);
-  await expect(page.locator(".queue-summary")).toContainText("2 selected for settings");
+  await expect(page.getByRole("button", { name: "Change settings of 2" })).toBeVisible();
   await expect(page.locator(".ledger-total")).toHaveText(total);
   await page.getByRole("button", { name: "Prepare 2 retries", exact: true }).click();
   await expect(page.getByRole("button", { name: "All files 4", exact: true })).toHaveAttribute(
@@ -337,23 +424,22 @@ test("filtered batch recovery keeps successful receipts and prepares only unfini
   await expect(page.locator(".file-row.is-selected .file-row-main").first()).toBeFocused();
   await page.getByRole("button", { name: "Easy to share", exact: true }).click();
   for (const row of await page.locator(".file-row.is-selected").all()) {
-    await expect(row.locator(".target-format")).toContainText("JPEG");
-    await expect(row.locator(".row-state")).toContainText("Not measured");
+    await expect(row).toContainText(/JPEG(?: · Not measured|, not see-through)/);
   }
-  await expect(page.locator('[data-file-id="canceled-image"]')).toContainText(
-    "Fit within 1920 × 1920",
+  await expect(page.locator('[data-file-id="canceled-image"] .file-reason')).toHaveAttribute(
+    "title",
+    /Fit within 1920 × 1920/,
   );
   const untouched = page
     .locator(".file-row")
-    .filter({ has: page.getByRole("checkbox", { name: "Select O'Reilly cup.jpg" }) });
-  await expect(untouched).toContainText("4032 × 3024");
-  await expect(untouched).not.toContainText("Fit within");
+    .filter({ has: page.getByRole("checkbox", { name: "Select O'Reilly jumper.jpg" }) });
+  await expect(untouched.locator(".file-reason")).toHaveAttribute("title", /4032 × 3024/);
   await expect(page.locator(".ledger-total")).toHaveText(total);
-  // Filtering never narrows the explicitly queue-wide Convert action.
-  await page.getByRole("button", { name: "Completed 1", exact: true }).click();
+  // Filtering never narrows the explicitly queue-wide Save action.
+  await page.getByRole("button", { name: "Saved 1", exact: true }).click();
   await expect(page.locator(".file-row")).toHaveCount(1);
-  await page.getByRole("button", { name: "Convert 3 files", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Cancel all", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /^Save 3 files/ }).click();
+  await expect(page.getByRole("button", { name: /^Cancel all/ })).toBeVisible();
   await expect(page.locator(".file-row.status-succeeded")).toHaveCount(1);
 });
 
@@ -361,22 +447,58 @@ test("empty filters, keyboard removal and recovery stay usable at minimum size",
   page,
 }) => {
   await page.setViewportSize({ width: 780, height: 620 });
-  await settle(page, "demo=recovery&theme=dark&selection=all");
+  await settle(page, "demo=recovery&screen=all&theme=dark&selection=all");
   await page.getByRole("button", { name: "Needs attention 2", exact: true }).click();
   await page.keyboard.press("Delete");
   await expect(
     page.getByRole("button", { name: "Needs attention 0", exact: true }),
   ).toBeFocused();
   await expect(page.getByText("No files need attention", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Convert", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Save 1 file", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "Show all files", exact: true }).click();
   await expect(page.locator(".file-row")).toHaveCount(2);
   await expect(page.locator(".file-row.status-succeeded")).toHaveCount(1);
   await expect(page.locator(".file-row.status-ready")).toHaveCount(1);
   expect(
     await page
-      .locator(".conversion-ledger")
+      .locator(".file-list")
       .evaluate((node) => node.scrollWidth <= node.clientWidth + 1),
   ).toBe(true);
   await page.screenshot({ path: resolve(screenshotRoot, "recovery-minimum-dark.png") });
+});
+
+test("size limits remain usable at desktop and minimum window sizes", async ({ page }) => {
+  for (const [width, height, theme] of [
+    [1280, 800, "light"],
+    [780, 620, "dark"],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await settle(page, `demo=engine-native&theme=${theme}`);
+    await page
+      .getByRole("button", { name: "Inspect O'Reilly jumper.jpg", exact: true })
+      .click();
+    const label = await openLabel(page);
+    await page.getByRole("checkbox", { name: "Limit output file size" }).check();
+    await label.getByLabel("Output size unit").selectOption("KB");
+    await label.getByLabel("Maximum output size", { exact: true }).fill("250");
+    await expect(label.getByLabel("Maximum output size", { exact: true })).toHaveValue("250");
+    await label.getByLabel("Maximum output size", { exact: true }).scrollIntoViewIfNeeded();
+    await expect(label.getByLabel("Output size unit")).toBeInViewport();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.screenshot({
+      path: resolve(screenshotRoot, `size-limit-${width}-${theme}.png`),
+    });
+    await page.addScriptTag({ content: axe.source });
+    const violations = await page.evaluate(async () => {
+      const axeApi = (window as typeof window & { axe: typeof axe }).axe;
+      return (
+        await axeApi.run(document, {
+          runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21aa"] },
+        })
+      ).violations;
+    });
+    expect(violations).toEqual([]);
+  }
 });

@@ -10,7 +10,7 @@
 - Image output: PNG, JPEG, WebP, AVIF, and multi-resolution ICO when the active engine proves the required encoders and muxers.
 - Video output: Universal MP4, Smaller MP4, Web-friendly WebM, and animated GIF.
 - Image controls: outcome quality, original or constrained dimensions, alpha flattening background, metadata policy, destination, and naming.
-- Image outcome shortcuts: Easy to share, Smaller file, and Keep transparency.
+- Image outcome shortcuts: Easy to share, Keep full size, and Keep transparency.
   Each resolves against actual capabilities for each selected image, retains
   metadata and animation consent, and leaves video settings unchanged. Sharing
   fits known large sources inside 1920 × 1920 px without enlarging small images;
@@ -29,7 +29,7 @@
 
 ## Capability-dependent, not unconditional promises
 
-- Video, animated GIF, WebP and AVIF output need a local media engine. Without
+- Video, animated GIF and AVIF output need a local media engine. Without
   one they are disabled with the reason, not hidden and not offered.
 - Keeping source metadata needs a local media engine. The built-in image engine
   writes no source metadata and refuses the request rather than silently

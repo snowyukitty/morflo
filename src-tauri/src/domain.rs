@@ -30,6 +30,8 @@ pub enum JobPhase {
     #[serde(rename = "Preparing palette")]
     PreparingPalette,
     Encoding,
+    #[serde(rename = "Fitting size")]
+    FittingSize,
     Finalizing,
     Converted,
     Canceled,
@@ -90,6 +92,10 @@ pub struct OutputSummary {
     pub height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<f64>,
+    /// Identifies the exact bytes of a saved image, so the interface can tell
+    /// whether a comparison made earlier shows this very file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +113,20 @@ pub struct MediaWarning {
     pub title: String,
     pub message: String,
     pub severity: WarningSeverity,
+}
+
+impl MediaWarning {
+    /// The file stops before its picture or film does.
+    pub const CUT_SHORT: &str = "cut-short";
+}
+
+impl MediaFile {
+    #[must_use]
+    pub fn is_cut_short(&self) -> bool {
+        self.warnings
+            .iter()
+            .any(|warning| warning.code == MediaWarning::CUT_SHORT)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +149,10 @@ pub struct MediaFile {
     pub duration_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_alpha: Option<bool>,
+    /// Whether any pixel really lets something through. Many files carry an
+    /// alpha channel that is opaque everywhere. Missing when nobody could look.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,6 +184,8 @@ pub struct InspectedSource {
     pub path: PathBuf,
     pub format_name: String,
     pub primary_codec: Option<String>,
+    /// How the picture is stored, in the media engine's words, when it said so.
+    pub pixel_format: Option<String>,
     pub primary_stream_index: u32,
     pub alpha_stream_index: Option<u32>,
 }
@@ -205,6 +231,15 @@ pub enum AnimationPolicy {
     First,
 }
 
+/// What to do with a picture that was cut short. Never assumed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IncompletePolicy {
+    #[default]
+    Ask,
+    Keep,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Resolution {
@@ -240,6 +275,8 @@ pub enum DestinationMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageSettings {
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
     pub output_format: OutputFormat,
     pub quality: Quality,
     pub resize_mode: ResizeMode,
@@ -249,11 +286,16 @@ pub struct ImageSettings {
     pub background: String,
     pub metadata: MetadataPolicy,
     pub animation: AnimationPolicy,
+    /// Older callers say nothing, which is not consent.
+    #[serde(default)]
+    pub incomplete: IncompletePolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoSettings {
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
     pub output_format: OutputFormat,
     pub resolution: Resolution,
     pub quality: Quality,
@@ -287,6 +329,7 @@ pub struct ConversionSettings {
 #[serde(rename_all = "camelCase")]
 pub struct StartJobRequest {
     pub job_id: String,
+    pub run_id: String,
     pub settings: ConversionSettings,
 }
 
@@ -338,6 +381,48 @@ pub struct PreviewAsset {
     pub data_base64: String,
 }
 
+/// Ask what one image conversion would produce, without saving it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomePreviewRequest {
+    pub request_id: String,
+    pub job_id: String,
+    pub settings: ConversionSettings,
+    /// False measures the size only, for files that are not on screen.
+    pub with_pictures: bool,
+}
+
+/// The measured result of a real encode that was then thrown away.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomePreview {
+    pub job_id: String,
+    pub format: OutputFormat,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fingerprint: Option<String>,
+    /// Absent when only the size was asked for, or when the picture could not
+    /// be shown. The size is a measurement either way.
+    pub pictures: Option<OutcomePictures>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomePictures {
+    /// Whether before and after show the same framing.
+    pub aligned: bool,
+    pub overview: OutcomePair,
+    pub close_up: Option<OutcomePair>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomePair {
+    pub before: PreviewAsset,
+    pub after: PreviewAsset,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoryboardAsset {
@@ -354,6 +439,7 @@ pub struct StartupReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversionErrorCode {
+    SizeLimitUnreachable,
     UnsupportedFormat,
     UnsupportedCodec,
     DamagedInput,
@@ -409,6 +495,8 @@ impl ConversionError {
 #[serde(rename_all = "camelCase")]
 pub struct JobProgressEvent {
     pub job_id: String,
+    /// Which run of the job this is about. A retried job keeps its id.
+    pub run_id: String,
     pub status: JobStatus,
     pub phase: JobPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,6 +511,7 @@ impl JobProgressEvent {
     pub fn state(job_id: impl Into<String>, status: JobStatus, phase: JobPhase) -> Self {
         Self {
             job_id: job_id.into(),
+            run_id: String::new(),
             status,
             phase,
             progress: None,

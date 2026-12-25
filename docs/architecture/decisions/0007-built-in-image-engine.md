@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-09-03
+- Amended by: [ADR 0008](0008-libwebp-and-measured-previews.md) (WebP output, cancellation)
 
 ## Context
 

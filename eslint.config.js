@@ -14,6 +14,7 @@ export default tseslint.config(
       "node_modules/**",
       "src-tauri/target/**",
       "work/**",
+      "site/**",
       "artifacts/**",
       "screenshots/**",
       "fixtures/generated/**",
@@ -25,6 +26,11 @@ export default tseslint.config(
     languageOptions: {
       globals: globals.node,
     },
+  },
+  {
+    // These run in the browser, or hand functions to one.
+    files: ["scripts/site/*.{js,mjs}"],
+    languageOptions: { globals: globals.browser },
   },
   ...tseslint.configs.strictTypeChecked.map((config) => ({
     ...config,

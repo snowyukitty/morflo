@@ -11,13 +11,13 @@ function appUrl(query: string): string {
 
 test("records bounded frontend startup and 20-file queue responsiveness", async ({ page }) => {
   const coldStarted = performance.now();
-  await page.goto(appUrl("demo=batch&theme=light"));
-  await expect(page.getByRole("heading", { name: "Conversion queue" })).toBeVisible();
+  await page.goto(appUrl("demo=batch&screen=all&theme=light"));
+  await expect(page.getByRole("list", { name: "Files to convert" })).toBeVisible();
   const coldUsefulRenderMs = performance.now() - coldStarted;
 
   const warmStarted = performance.now();
   await page.reload();
-  await expect(page.getByRole("heading", { name: "Conversion queue" })).toBeVisible();
+  await expect(page.getByRole("list", { name: "Files to convert" })).toBeVisible();
   const warmUsefulRenderMs = performance.now() - warmStarted;
 
   const selectionLatenciesMs: number[] = [];

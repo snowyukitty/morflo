@@ -1,13 +1,20 @@
+import { copy } from "../i18n";
+
+/**
+ * 1 KB is 1,000 bytes, the same as in the size limit, so a file that fits its
+ * limit also looks like it. File Explorer counts 1,024 and shows a little less.
+ */
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1_000) return `${bytes} B`;
+  const round = (value: number) => (value < 9.95 ? value.toFixed(1) : value.toFixed(0));
   const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes / 1024;
+  let value = bytes / 1_000;
   let unit = units[0] ?? "KB";
-  for (let index = 1; index < units.length && value >= 1024; index += 1) {
-    value /= 1024;
+  for (let index = 1; index < units.length && Number(round(value)) >= 1_000; index += 1) {
+    value /= 1_000;
     unit = units[index] ?? unit;
   }
-  return `${value < 10 ? value.toFixed(1) : value.toFixed(0)} ${unit}`;
+  return `${round(value)} ${unit}`;
 }
 
 export function formatDuration(seconds?: number): string {
@@ -37,7 +44,7 @@ export function formatDimensions(width?: number, height?: number): string {
 }
 
 export function extensionLabel(extension: string): string {
-  return extension.replace(/^\./u, "").toUpperCase() || "FILE";
+  return extension.replace(/^\./u, "").toUpperCase() || copy.technical.unknownType;
 }
 
 export function basename(path: string): string {

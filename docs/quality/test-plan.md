@@ -8,7 +8,7 @@
 4. **Product-journey tests**: PNG → JPEG, batch JPEG → WebP, MOV → MP4, trimmed GIF, cancellation, retry, collision suffixing, reveal contract, corrupt input, and international paths.
 5. **Visual review**: deterministic states at 1440×900, 1280×800, minimum window, light/dark, active, GIF, complete, and error; three critique passes are logged.
 6. **Browser accessibility**: computed contrast and serious/critical axe rules across empty, queue, GIF dark, and error states; 200% text-size operation; 100/125/150% scale captures.
-7. **Performance**: cold/warm inspection, first real progress, large-image child-process memory, process-tree cancellation, useful frontend render, and 20-item queue interaction. See [performance observations](performance.md).
+7. **Performance**: cold/warm inspection, first real progress, large-image child-process memory, process-tree cancellation, useful frontend render, and 20-item queue interaction.
 8. **Clean build/package**: frozen install, checks, tests, production build, unsigned package, launch smoke test, and offline smoke test where feasible.
 9. **Native Windows package**: MSVC/NSIS construction, Defender scan, silent
    install, Authenticode status, Tauri bundle-token traceability, direct desktop
@@ -54,6 +54,23 @@
     copy only manifest-declared files into the Cargo target, and pass an exact
     temporary Tauri resource map. Package inspection must list no FFmpeg,
     ffprobe, engine manifest, or engine-support file in a normal installer.
+14. **Output size limits**: frontend cases cover decimal entry, KB/MB changes,
+    image/video batch scope and clearing limits on GIF selection. Rust cases
+    cover legacy IPC requests, bounds, finite-duration/multi-audio budgets,
+    bounded attempts, impossible lossless limits and cancellation before
+    publication. Real encodes measure JPEG/WebP/MP4/WebM bytes; AVIF coverage
+    depends on the probed engine. `pnpm test:native:size:windows` drives the
+    packaged UI through JPEG/MP4 same-format limits and PNG rejection, checks
+    source/existing-output hashes, dimensions, full duration, both audio tracks,
+    decodability and partial cleanup. Fitting stays indeterminate until verified.
+
+15. **Preview before saving**: Rust tests require the previewed size to equal the
+    published size for the same settings, cancellation and replacement of a
+    running preview, source immutability and an empty preview folder afterwards.
+    Frontend cases cover ordering, debouncing, stopping, retry and releasing
+    pictures. `pnpm test:native:preview:windows` drives a release executable:
+    both pictures decode, every offered choice gets a size, the saved size equals
+    the shown size, sources are unchanged and nothing is left behind.
 
 Mocks and synthetic engine adapters are labelled `mock` or `synthetic`; no such
 result can move a conversion route into the verified matrix, establish a

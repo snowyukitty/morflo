@@ -14,6 +14,7 @@ use crate::domain::{
 };
 
 const RECOVERY_DIRECTORY: &str = "morflo-recovery-v1";
+const PREVIEW_DIRECTORY: &str = "morflo-preview-v1";
 static RECOVERY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,11 +33,16 @@ pub struct ReservedOutput {
     pub final_path: PathBuf,
     pub partial_path: PathBuf,
     pub replace_existing: bool,
+    /// False for a preview, which is measured and thrown away.
+    publishable: bool,
     owner: OutputReservations,
 }
 
 impl Drop for ReservedOutput {
     fn drop(&mut self) {
+        if !self.publishable {
+            self.cleanup_partial();
+        }
         if let Ok(mut paths) = self.owner.paths.lock() {
             paths.remove(&normalized_key(&self.final_path));
         }
@@ -102,12 +108,33 @@ impl OutputReservations {
             final_path,
             partial_path,
             replace_existing,
+            publishable: true,
             owner: self.clone(),
         })
     }
 }
 
 impl ReservedOutput {
+    /// Reserve a private temporary file for measuring a conversion.
+    ///
+    /// It lives in Morflo's own folder under the system temporary directory,
+    /// never beside the source, and is tracked by the same recovery journal as
+    /// any partial output, so a crash cannot leave it behind for good. Dropping
+    /// it deletes the file, and it can never be published.
+    pub fn for_preview(format: OutputFormat) -> Result<Self, ConversionError> {
+        let directory = private_directory(PREVIEW_DIRECTORY);
+        prepare_recovery_directory(&directory)?;
+        let extension = format.extension();
+        let partial_path = create_owned_partial(&directory, "preview", extension)?;
+        Ok(Self {
+            final_path: directory.join(format!("preview.{extension}")),
+            partial_path,
+            replace_existing: false,
+            publishable: false,
+            owner: OutputReservations::default(),
+        })
+    }
+
     pub fn validate_free_space(&self, required_bytes: u64) -> Result<(), ConversionError> {
         let Some(directory) = self.partial_path.parent() else {
             return Err(ConversionError::invalid(
@@ -169,6 +196,11 @@ impl ReservedOutput {
     }
 
     pub fn finalize(&self) -> Result<(), ConversionError> {
+        if !self.publishable {
+            return Err(ConversionError::invalid(
+                "A preview is measured and removed. It cannot be saved as an output.",
+            ));
+        }
         let metadata = std::fs::metadata(&self.partial_path).map_err(|error| {
             ConversionError::new(
                 ConversionErrorCode::EngineFailed,
@@ -538,15 +570,20 @@ fn remove_owned_temporary(path: &Path) {
 }
 
 fn recovery_directory() -> PathBuf {
+    private_directory(RECOVERY_DIRECTORY)
+}
+
+/// A folder of Morflo's own under the system temporary directory.
+fn private_directory(name: &str) -> PathBuf {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no preconditions and does not dereference pointers.
         let user_id = unsafe { libc::geteuid() };
-        std::env::temp_dir().join(format!("{RECOVERY_DIRECTORY}-{user_id}"))
+        std::env::temp_dir().join(format!("{name}-{user_id}"))
     }
     #[cfg(not(unix))]
     {
-        std::env::temp_dir().join(RECOVERY_DIRECTORY)
+        std::env::temp_dir().join(name)
     }
 }
 
@@ -1018,5 +1055,25 @@ mod tests {
         let linked = directory.path().join("linked-recovery");
         symlink(&private, &linked).expect("create recovery symlink");
         assert!(prepare_recovery_directory(&linked).is_err());
+    }
+
+    #[test]
+    fn a_preview_file_is_private_temporary_and_never_publishable() {
+        let preview = ReservedOutput::for_preview(OutputFormat::Webp).expect("reserve preview");
+        let partial = preview.partial_path.clone();
+        assert!(partial.starts_with(std::env::temp_dir()));
+        std::fs::write(&partial, b"measured").expect("write preview");
+        let error = preview.finalize().expect_err("a preview must not be saved");
+        assert_eq!(error.code, ConversionErrorCode::InvalidRequest);
+        assert!(!preview.final_path.exists());
+
+        let marker = recovery_directory().join(format!(
+            "{}.json",
+            recovery_token(&partial).expect("tracked name")
+        ));
+        assert!(marker.exists(), "a crash must be able to clean this up");
+        drop(preview);
+        assert!(!partial.exists());
+        assert!(!marker.exists());
     }
 }

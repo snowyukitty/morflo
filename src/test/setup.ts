@@ -13,3 +13,7 @@ Object.defineProperty(window, "matchMedia", {
     dispatchEvent: () => false,
   }),
 });
+
+// jsdom neither draws nor loads fonts. What is drawn is checked in a browser.
+HTMLCanvasElement.prototype.getContext = () => null;
+Object.defineProperty(document, "fonts", { value: { ready: Promise.resolve() } });

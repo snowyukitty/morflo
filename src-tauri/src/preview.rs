@@ -76,7 +76,7 @@ async fn render_thumbnail_with_copy(
             "-frames:v",
             "1",
             "-vf",
-            "scale=w='min(iw,512)':h='min(ih,512)':force_original_aspect_ratio=decrease:flags=lanczos",
+            "scale=w='min(iw,512)':h='min(ih,512)':force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int",
             "-c:v",
             "png",
             "-f",

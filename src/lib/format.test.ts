@@ -1,6 +1,16 @@
 import { describe, expect, test } from "vitest";
 
-import { formatMomentTime } from "./format";
+import { formatBytes, formatMomentTime } from "./format";
+
+test("counts a size as the size limit does", () => {
+  expect(formatBytes(999)).toBe("999 B");
+  expect(formatBytes(1_000)).toBe("1.0 KB");
+  // A file just inside 1 MB never looks like more than 1 MB, nor like 1000 KB.
+  expect(formatBytes(999_400)).toBe("999 KB");
+  expect(formatBytes(999_999)).toBe("1.0 MB");
+  expect(formatBytes(9_960)).toBe("10 KB");
+  expect(formatBytes(2_500_000_000)).toBe("2.5 GB");
+});
 
 describe("formatMomentTime", () => {
   test("keeps tenths for short GIF ranges", () => {

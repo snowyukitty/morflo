@@ -11,7 +11,7 @@ with `os error 4551` and Code Integrity events 3077/3033. Moving the target
 directory did not change the policy outcome. WSL can produce a Linux package,
 but it is not an acceptable Windows runtime or primary release architecture.
 
-An independent, read-only Agent Task Delegation review recommended keeping the
+An independent, read-only review recommended keeping the
 MSVC build and recovering only the exact generated artifact named by Cargo. It
 rejected elevation, policy weakening, path trust, self-signed certificates,
 cross-compilation as the primary route, and WSL/WSLg as runtime architecture.

@@ -1,10 +1,16 @@
 use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
 
 use serde::Deserialize;
-use tokio::time::timeout;
+use tokio::{
+    io::AsyncReadExt as _,
+    process::{Child, Command},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    completeness::CutShort,
     domain::{
         ConversionError, ConversionErrorCode, InspectedSource, JobPhase, JobStatus, MediaFile,
         MediaKind, MediaWarning, WarningSeverity,
@@ -86,6 +92,15 @@ pub async fn inspect_path(
     engine: &EngineRuntime,
     requested_path: &Path,
 ) -> Result<InspectedSource, ConversionError> {
+    inspect_unless_canceled(engine, requested_path, &CancellationToken::new()).await
+}
+
+/// The same, but give up when asked. By then nothing has the file open any more.
+pub async fn inspect_unless_canceled(
+    engine: &EngineRuntime,
+    requested_path: &Path,
+    cancellation: &CancellationToken,
+) -> Result<InspectedSource, ConversionError> {
     let path = validate_source(requested_path)?;
     let metadata = std::fs::metadata(&path).map_err(map_source_io_error)?;
     if metadata.len() == 0 {
@@ -104,7 +119,7 @@ pub async fn inspect_path(
         return native_inspection(path, metadata.len());
     }
 
-    let output = run_ffprobe(engine, &path).await?;
+    let output = run_ffprobe(engine, &path, cancellation).await?;
     if !output.status.success() {
         if let Ok(inspected) = native_inspection(path.clone(), metadata.len()) {
             return Ok(inspected);
@@ -129,6 +144,113 @@ pub async fn inspect_path(
     normalize_probe(path, metadata.len(), probe)
 }
 
+/// Look for pixels that are really see-through, for a file someone added.
+///
+/// An alpha channel alone says little: many opaque pictures carry one. This
+/// reads the whole picture, so it is asked once per added file and never for an
+/// output. When the picture cannot be read here, the answer stays unknown and
+/// the interface treats the channel as real transparency.
+pub async fn note_transparency(source: &mut InspectedSource) {
+    static LOOKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    // An animation is only ever read as one picture here, and that need not be
+    // the frame an engine picks, so nothing is claimed about it.
+    if source.media.kind != MediaKind::Image
+        || source.media.has_alpha == Some(false)
+        || source.media.animated != Some(false)
+    {
+        return;
+    }
+    let Ok(_permit) = LOOKING.acquire().await else {
+        return;
+    };
+    let path = source.path.clone();
+    source.media.transparent =
+        tokio::task::spawn_blocking(move || crate::image_engine::has_transparent_pixels(&path))
+            .await
+            .ok()
+            .flatten();
+}
+
+/// Inspect a file a person added, and look for what they should know before
+/// anything is saved.
+pub async fn inspect_added(
+    engine: &EngineRuntime,
+    path: &Path,
+) -> Result<InspectedSource, ConversionError> {
+    let inspected = inspect_path(engine, path).await;
+    let place = match &inspected {
+        Ok(source) => source.path.clone(),
+        Err(error)
+            if matches!(
+                error.code,
+                ConversionErrorCode::UnsupportedFormat | ConversionErrorCode::DamagedInput
+            ) =>
+        {
+            path.to_path_buf()
+        }
+        Err(_) => return inspected,
+    };
+    let cut = look_for_end(place).await;
+    if cut.is_none() && inspected.is_err() {
+        return inspected;
+    }
+    let mut source = match (inspected, cut) {
+        (Ok(source), None) => source,
+        (Ok(mut source), Some(CutShort::PartRemains)) => {
+            source
+                .media
+                .warnings
+                .insert(0, cut_warning(source.media.kind));
+            source
+        }
+        (outcome, _) => {
+            let error = ConversionError::new(
+                ConversionErrorCode::DamagedInput,
+                "This file appears to be damaged",
+                "The file was cut short, and what is left cannot be read. Look for a complete copy.",
+            );
+            return Err(
+                match outcome.err().and_then(|error| error.technical_details) {
+                    Some(details) => error.with_details(details),
+                    None => error,
+                },
+            );
+        }
+    };
+    note_transparency(&mut source).await;
+    Ok(source)
+}
+
+async fn look_for_end(path: std::path::PathBuf) -> Option<CutShort> {
+    // A picture is read whole, so not too many at once.
+    static LOOKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = LOOKING.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || crate::completeness::cut_short(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn cut_warning(kind: MediaKind) -> MediaWarning {
+    let (title, message) = if kind == MediaKind::Video {
+        (
+            "This video ends early",
+            "The file was cut short, so its end is missing. Morflo converts the part that is there.",
+        )
+    } else {
+        (
+            "Part of this picture is missing",
+            "The file was cut short, so the rest of the picture is gone. Look for a complete copy, or use what is left.",
+        )
+    };
+    MediaWarning {
+        code: MediaWarning::CUT_SHORT.to_owned(),
+        title: title.to_owned(),
+        message: message.to_owned(),
+        severity: WarningSeverity::Warning,
+    }
+}
+
 pub fn failed_media_file(path: &Path, error: ConversionError) -> MediaFile {
     let metadata = std::fs::metadata(path).ok();
     MediaFile {
@@ -144,6 +266,7 @@ pub fn failed_media_file(path: &Path, error: ConversionError) -> MediaFile {
         height: None,
         duration_seconds: None,
         has_alpha: None,
+        transparent: None,
         animated: None,
         video_codec: None,
         video_tracks: None,
@@ -190,6 +313,7 @@ async fn execute_ffprobe_with_entries(
     ffprobe_path: &Path,
     path: &Path,
     show_entries: &str,
+    cancellation: &CancellationToken,
 ) -> Result<std::process::Output, ConversionError> {
     let mut command = crate::engine_process::engine_command(ffprobe_path);
     command
@@ -208,38 +332,95 @@ async fn execute_ffprobe_with_entries(
             show_entries,
         ])
         .arg(path)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+        .stdin(Stdio::null());
+    output_of(&mut command, cancellation).await
+}
 
-    match timeout(PROBE_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(ConversionError::new(
+/// Everything a short-lived engine says. When it is canceled or takes too long
+/// it is ended, and its end awaited, so the file it read can be removed.
+async fn output_of(
+    command: &mut Command,
+    cancellation: &CancellationToken,
+) -> Result<std::process::Output, ConversionError> {
+    let unreadable = |error: std::io::Error| {
+        ConversionError::new(
             ConversionErrorCode::EngineFailed,
             "This file could not be inspected",
             "The local media engine could not read the selected file.",
         )
-        .with_details(error.to_string())),
-        Err(_) => Err(ConversionError::new(
-            ConversionErrorCode::DamagedInput,
-            "Inspection took too long",
-            "The file may be damaged, incomplete, or on an unavailable drive.",
-        )),
-    }
+        .with_details(error.to_string())
+    };
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(unreadable)?;
+    let error = tokio::select! {
+        ended = timeout(PROBE_TIMEOUT, read_all(&mut child)) => match ended {
+            Ok(output) => return output.map_err(unreadable),
+            Err(_) => ConversionError::new(
+                ConversionErrorCode::DamagedInput,
+                "Inspection took too long",
+                "The file may be damaged, incomplete, or on an unavailable drive.",
+            ),
+        },
+        () = cancellation.cancelled() => ConversionError::new(
+            ConversionErrorCode::Canceled,
+            "Conversion canceled",
+            "The temporary output was not published.",
+        ),
+    };
+    let _ = child.kill().await;
+    Err(error)
+}
+
+async fn read_all(child: &mut Child) -> std::io::Result<std::process::Output> {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let (_, _, status) = tokio::try_join!(
+        async {
+            match out {
+                Some(mut pipe) => pipe.read_to_end(&mut stdout).await,
+                None => Ok(0),
+            }
+        },
+        async {
+            match err {
+                Some(mut pipe) => pipe.read_to_end(&mut stderr).await,
+                None => Ok(0),
+            }
+        },
+        child.wait(),
+    )?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 async fn run_ffprobe(
     engine: &EngineRuntime,
     path: &Path,
+    cancellation: &CancellationToken,
 ) -> Result<std::process::Output, ConversionError> {
     let ffprobe_path = &engine.media()?.ffprobe;
-    let output = execute_ffprobe_with_entries(ffprobe_path, path, SHOW_ENTRIES_MODERN).await?;
+    let output =
+        execute_ffprobe_with_entries(ffprobe_path, path, SHOW_ENTRIES_MODERN, cancellation).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("stream_side_data")
             || stderr.contains("frame_side_data")
             || stderr.contains("show_entries")
         {
-            return execute_ffprobe_with_entries(ffprobe_path, path, SHOW_ENTRIES_LEGACY).await;
+            return execute_ffprobe_with_entries(
+                ffprobe_path,
+                path,
+                SHOW_ENTRIES_LEGACY,
+                cancellation,
+            )
+            .await;
         }
     }
     Ok(output)
@@ -258,7 +439,7 @@ fn native_inspection(
 ) -> Result<InspectedSource, ConversionError> {
     let facts = crate::image_engine::inspect(&path).ok_or_else(|| {
         ConversionError::new(
-            ConversionErrorCode::UnsupportedFormat,
+            ConversionErrorCode::EngineMissing,
             "This file needs a local media engine",
             "Morflo's built-in engine reads common images. Install a compatible FFmpeg build, or choose an engine folder in Diagnostics, to open videos and other formats.",
         )
@@ -289,6 +470,7 @@ fn native_inspection(
         height: Some(facts.height),
         duration_seconds: None,
         has_alpha: Some(facts.has_alpha),
+        transparent: None,
         animated: Some(facts.animated),
         video_codec: None,
         video_tracks: None,
@@ -308,6 +490,7 @@ fn native_inspection(
         path,
         format_name: facts.format_name.to_owned(),
         primary_codec: Some(facts.codec_name.to_owned()),
+        pixel_format: None,
         primary_stream_index: 0,
         alpha_stream_index: None,
     })
@@ -390,13 +573,13 @@ fn normalize_probe(
     );
     let animated = (kind == MediaKind::Image)
         .then(|| is_animated(primary, duration, &probe.format.format_name));
-    let has_alpha = (kind == MediaKind::Image).then(|| {
-        alpha_stream_index.is_some()
-            || primary
-                .pix_fmt
-                .as_deref()
-                .is_some_and(pixel_format_may_have_alpha)
-    });
+    // Without a pixel format nobody knows, and the answer says so.
+    let has_alpha = (kind == MediaKind::Image)
+        .then(|| match (alpha_stream_index, primary.pix_fmt.as_deref()) {
+            (Some(_), _) => Some(true),
+            (None, format) => format.map(pixel_format_may_have_alpha),
+        })
+        .flatten();
     let hdr = (kind == MediaKind::Video).then(|| {
         primary
             .color_transfer
@@ -431,6 +614,7 @@ fn normalize_probe(
             .then_some(duration)
             .flatten(),
         has_alpha,
+        transparent: None,
         animated,
         video_codec: (kind == MediaKind::Video)
             .then(|| primary.codec_name.clone())
@@ -452,6 +636,7 @@ fn normalize_probe(
         path,
         format_name: probe.format.format_name,
         primary_codec: primary.codec_name.clone(),
+        pixel_format: primary.pix_fmt.clone(),
         primary_stream_index: primary.index,
         alpha_stream_index,
     })
@@ -820,6 +1005,43 @@ mod tests {
 
         assert!(validated.is_absolute());
         assert!(!validated.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_canceled_inspection_ends_its_engine_before_it_returns() {
+        let mut command = crate::engine_process::engine_command(Path::new("ping.exe"));
+        command.args(["-n", "60", "127.0.0.1"]).stdin(Stdio::null());
+        let cancellation = CancellationToken::new();
+        let cancel = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = output_of(&mut command, &cancellation).await.unwrap_err();
+        assert_eq!(error.code, ConversionErrorCode::Canceled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_missing_pixel_format_is_unknown_and_not_opaque() {
+        let alpha = |format: &str| {
+            let json = format!(
+                r#"{{"streams":[{{"index":0,"codec_name":"png","codec_type":"video","width":4,"height":4{format}}}],"format":{{"format_name":"png_pipe"}}}}"#
+            );
+            normalize_probe(
+                std::path::PathBuf::from("picture.png"),
+                1,
+                serde_json::from_str(&json).expect("read the probe"),
+            )
+            .expect("describe the picture")
+            .media
+            .has_alpha
+        };
+        assert_eq!(alpha(""), None);
+        assert_eq!(alpha(r#","pix_fmt":"rgb24""#), Some(false));
+        assert_eq!(alpha(r#","pix_fmt":"rgba""#), Some(true));
     }
 
     #[test]

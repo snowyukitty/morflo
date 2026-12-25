@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Morflo",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "identifier": "com.morflo.desktop",
   "build": {
     "beforeBuildCommand": "pnpm build:frontend",
@@ -36,6 +36,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "publisher": "Snowy",
+    "copyright": "Copyright (c) 2026 Snowy (snowyukitty)",
+    "homepage": "https://morflo.pages.dev/",
     "category": "Utility",
     "shortDescription": "Local image and video conversion",
     "longDescription": "Morflo converts common images and videos locally without uploading files.",

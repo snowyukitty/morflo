@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use crate::{
     domain::{
         AnimationPolicy, ConversionError, ConversionErrorCode, ConversionSettings, GifPreset,
-        GifSettings, ImageSettings, InspectedSource, JobPhase, LoopBehavior, MediaKind,
-        MetadataPolicy, OutputFormat, Quality, ResizeMode, Resolution, VideoSettings,
+        GifSettings, ImageSettings, IncompletePolicy, InspectedSource, JobPhase, LoopBehavior,
+        MediaKind, MetadataPolicy, OutputFormat, Quality, ResizeMode, Resolution, VideoSettings,
     },
     engine::EngineRuntime,
     output::ReservedOutput,
@@ -12,6 +12,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct ConversionPlan {
+    pub size_limit: Option<crate::size_limit::SizeLimit>,
     pub program: ConversionProgram,
     pub output_format: OutputFormat,
     pub temporary_paths: Vec<std::path::PathBuf>,
@@ -62,7 +63,8 @@ pub fn plan_conversion(
     settings: &ConversionSettings,
     output: &ReservedOutput,
 ) -> Result<ConversionPlan, ConversionError> {
-    match source.media.kind {
+    let limit = crate::size_limit::SizeLimit::from_settings(source, settings)?;
+    let mut plan = match source.media.kind {
         MediaKind::Image => plan_image(engine, source, &settings.image, output),
         MediaKind::Video if settings.video.output_format == OutputFormat::Gif => {
             plan_gif(engine, source, &settings.gif, output)
@@ -73,7 +75,12 @@ pub fn plan_conversion(
             "This file is not supported",
             "Choose a supported image or video file.",
         )),
+    }?;
+    if let Some(limit) = &limit {
+        limit.configure(&mut plan.program, plan.output_format);
     }
+    plan.size_limit = limit;
+    Ok(plan)
 }
 
 fn plan_video(
@@ -325,8 +332,9 @@ fn plan_gif(
     };
     let start = format!("{:.3}", settings.start_seconds);
     let end = format!("{:.3}", settings.end_seconds);
+    // Without these flags every colour comes out one to two levels too dark.
     let frames = format!(
-        "trim=start={start}:end={end},setpts=PTS-STARTPTS,fps={},scale=w='max(2,trunc(min(iw,{})/2)*2)':h=-2:flags=lanczos",
+        "trim=start={start}:end={end},setpts=PTS-STARTPTS,fps={},scale=w='max(2,trunc(min(iw,{})/2)*2)':h=-2:flags=lanczos+accurate_rnd+full_chroma_int",
         settings.fps, settings.width
     );
     let palette_path = output.create_temporary("palette", "png")?;
@@ -397,6 +405,7 @@ fn plan_gif(
     ];
 
     Ok(ConversionPlan {
+        size_limit: None,
         program: ConversionProgram::Engine(vec![
             ConversionStage {
                 args: palette_args,
@@ -450,6 +459,13 @@ fn plan_image(
             "Morflo will not silently select one frame from an animated image.",
         ));
     }
+    if source.media.is_cut_short() && settings.incomplete != IncompletePolicy::Keep {
+        return Err(ConversionError::new(
+            ConversionErrorCode::InvalidRequest,
+            "Part of this picture is missing",
+            "Morflo will not save a picture that was cut short without being told to.",
+        ));
+    }
 
     // Without a media engine the built-in image engine does the work. With one,
     // the media engine keeps every image journey exactly as it was, so an
@@ -458,7 +474,7 @@ fn plan_image(
         return plan_native_image(source, settings, output);
     }
 
-    let resize_filter = image_resize_filter(settings)?;
+    let resize_filter = exact_colour(source, settings, image_resize_filter(settings)?);
     let mut args = vec![
         OsString::from("-hide_banner"),
         OsString::from("-loglevel"),
@@ -565,7 +581,7 @@ fn plan_image(
                 OsString::from("-cpu-used"),
                 OsString::from("6"),
             ]);
-            if source.media.has_alpha == Some(true) {
+            if source.media.has_alpha != Some(false) {
                 args.extend([
                     OsString::from("-pix_fmt:v:0"),
                     OsString::from("yuv444p"),
@@ -641,7 +657,9 @@ fn plan_native_image(
     image_resize_filter(settings)?;
 
     Ok(ConversionPlan {
+        size_limit: None,
         program: ConversionProgram::Native(Box::new(crate::image_engine::NativeImageTask {
+            lossy_quality: None,
             source: source.path.clone(),
             target: output.partial_path.clone(),
             format: settings.output_format,
@@ -658,6 +676,7 @@ fn single_stage_plan(
     duration_seconds: Option<f64>,
 ) -> ConversionPlan {
     ConversionPlan {
+        size_limit: None,
         program: ConversionProgram::Engine(vec![ConversionStage {
             args,
             phase: JobPhase::Encoding,
@@ -676,7 +695,7 @@ fn append_regular_image_mapping(
     settings: &ImageSettings,
     resize_filter: Option<&str>,
 ) -> Result<(), ConversionError> {
-    let flatten_alpha = source.media.has_alpha == Some(true)
+    let flatten_alpha = source.media.has_alpha != Some(false)
         && matches!(settings.output_format, OutputFormat::Jpeg);
     if flatten_alpha {
         let background = validated_background(&settings.background)?;
@@ -722,7 +741,7 @@ fn append_avif_mapping(
     source: &InspectedSource,
     resize_filter: Option<&str>,
 ) {
-    if source.media.has_alpha == Some(true) {
+    if source.media.has_alpha != Some(false) {
         let (prefix, input) = filter_source(source);
         let resize = resize_filter
             .map(|filter| format!("{filter},"))
@@ -751,8 +770,12 @@ fn append_avif_mapping(
 
 fn append_ico_mapping(args: &mut Vec<OsString>, source: &InspectedSource) {
     let (prefix, input) = filter_source(source);
+    let exact = exact_reading(source)
+        .filter(|_| is_jpeg(source))
+        .map(|filter| format!("{filter},"))
+        .unwrap_or_default();
     let graph = format!(
-        "{prefix}{input}format=rgba,split=4[m16][m32][m48][m256];[m16]scale=16:16:force_original_aspect_ratio=decrease:flags=lanczos,pad=16:16:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o16];[m32]scale=32:32:force_original_aspect_ratio=decrease:flags=lanczos,pad=32:32:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o32];[m48]scale=48:48:force_original_aspect_ratio=decrease:flags=lanczos,pad=48:48:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o48];[m256]scale=256:256:force_original_aspect_ratio=decrease:flags=lanczos,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o256]"
+        "{prefix}{input}{exact}format=rgba,split=4[m16][m32][m48][m256];[m16]scale=16:16:force_original_aspect_ratio=decrease:flags=lanczos,pad=16:16:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o16];[m32]scale=32:32:force_original_aspect_ratio=decrease:flags=lanczos,pad=32:32:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o32];[m48]scale=48:48:force_original_aspect_ratio=decrease:flags=lanczos,pad=48:48:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o48];[m256]scale=256:256:force_original_aspect_ratio=decrease:flags=lanczos,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=0x00000000[o256]"
     );
     args.extend([
         OsString::from("-filter_complex"),
@@ -823,6 +846,58 @@ fn image_resize_filter(settings: &ImageSettings) -> Result<Option<String>, Conve
     Ok(Some(filter))
 }
 
+/// Reads half-size colour exactly, for a result that keeps it.
+///
+/// JPEG, lossy WebP and most AVIF pictures store their colour at half size. The media
+/// engine's quick way back to full size makes green a level too dark everywhere and is
+/// far off at coloured edges. So the picture is read exactly first and resized after
+/// that. These scaler flags work with FFmpeg 6.1 and 8.1; both were tried.
+const EXACTLY: &str = "scale=flags=bilinear+accurate_rnd+full_chroma_int";
+
+fn is_jpeg(source: &InspectedSource) -> bool {
+    source.primary_codec.as_deref() == Some("mjpeg")
+}
+
+/// The filter that reads this source exactly, for the kinds where that was measured to
+/// help. Everything else stays as it was: lossless and full-size colour has nothing to
+/// gain, and TIFF came out no better.
+fn exact_reading(source: &InspectedSource) -> Option<String> {
+    let see_through = source.alpha_stream_index.is_some();
+    let format = match (
+        source.primary_codec.as_deref()?,
+        source.pixel_format.as_deref().unwrap_or_default(),
+    ) {
+        ("mjpeg", "yuvj444p" | "yuv444p" | "gray") => return None,
+        ("mjpeg", _) => "gray|rgb24",
+        ("webp" | "av1", "yuva420p") => "rgba",
+        ("webp" | "av1", "yuv420p" | "yuvj420p" | "yuv422p" | "yuvj422p") => {
+            if see_through {
+                "rgba"
+            } else {
+                "rgb24"
+            }
+        }
+        // Straight to 48-bit colour, FFmpeg 8.1 loses green with these flags.
+        ("av1", "yuv420p10le") if !see_through => "gbrp16le",
+        _ => return None,
+    };
+    Some(format!("{EXACTLY},format={format}"))
+}
+
+fn exact_colour(
+    source: &InspectedSource,
+    settings: &ImageSettings,
+    resize_filter: Option<String>,
+) -> Option<String> {
+    if settings.output_format != OutputFormat::Png {
+        return resize_filter;
+    }
+    match (exact_reading(source), resize_filter) {
+        (Some(exact), Some(resize)) => Some(format!("{exact},{resize}")),
+        (exact, resize) => exact.or(resize),
+    }
+}
+
 fn validate_dimension(value: Option<u32>, label: &str) -> Result<u32, ConversionError> {
     let value =
         value.ok_or_else(|| ConversionError::invalid(format!("Enter an output {label}.")))?;
@@ -854,6 +929,7 @@ mod tests {
 
     fn image_settings(resize_mode: ResizeMode) -> ImageSettings {
         ImageSettings {
+            max_output_bytes: None,
             output_format: OutputFormat::Jpeg,
             quality: Quality::Balanced,
             resize_mode,
@@ -863,6 +939,48 @@ mod tests {
             background: "#F5F1E8".to_owned(),
             metadata: MetadataPolicy::Remove,
             animation: AnimationPolicy::Ask,
+            incomplete: IncompletePolicy::Ask,
+        }
+    }
+
+    #[test]
+    fn only_half_size_colour_is_read_another_way() {
+        let read = |codec: &str, pixel_format: &str, alpha: Option<u32>| {
+            let mut source = video_source(640, 480);
+            source.primary_codec = Some(codec.to_owned());
+            source.pixel_format = Some(pixel_format.to_owned());
+            source.alpha_stream_index = alpha;
+            exact_reading(&source).map(|filter| filter.rsplit('=').next().unwrap().to_owned())
+        };
+        assert_eq!(read("webp", "yuv420p", None).as_deref(), Some("rgb24"));
+        assert_eq!(read("webp", "yuva420p", None).as_deref(), Some("rgba"));
+        assert_eq!(read("av1", "yuv422p", None).as_deref(), Some("rgb24"));
+        assert_eq!(read("av1", "yuv420p", Some(1)).as_deref(), Some("rgba"));
+        assert_eq!(
+            read("av1", "yuv420p10le", None).as_deref(),
+            Some("gbrp16le")
+        );
+        assert_eq!(
+            read("mjpeg", "yuvj420p", None).as_deref(),
+            Some("gray|rgb24")
+        );
+        for (codec, pixel_format, alpha) in [
+            ("mjpeg", "yuvj444p", None),
+            ("mjpeg", "gray", None),
+            ("webp", "argb", None),
+            ("av1", "yuv444p", None),
+            ("av1", "yuv444p", Some(1)),
+            ("av1", "gray", None),
+            ("av1", "yuv420p10le", Some(1)),
+            ("png", "rgb24", None),
+            ("tiff", "yuv420p", None),
+            ("hevc", "yuv420p", None),
+        ] {
+            assert_eq!(
+                read(codec, pixel_format, alpha),
+                None,
+                "{codec} {pixel_format}"
+            );
         }
     }
 
@@ -881,6 +999,7 @@ mod tests {
                 height: Some(height),
                 duration_seconds: Some(10.0),
                 has_alpha: None,
+                transparent: None,
                 animated: None,
                 video_codec: Some("h264".to_owned()),
                 video_tracks: Some(1),
@@ -898,6 +1017,7 @@ mod tests {
             format_name: "mov,mp4".to_owned(),
             primary_codec: Some("h264".to_owned()),
             primary_stream_index: 0,
+            pixel_format: None,
             alpha_stream_index: None,
         }
     }
@@ -956,6 +1076,7 @@ mod tests {
         let settings = ConversionSettings {
             image: image_settings(ResizeMode::Original),
             video: VideoSettings {
+                max_output_bytes: None,
                 output_format: OutputFormat::Mp4,
                 resolution: Resolution::Hd720,
                 quality: Quality::Balanced,

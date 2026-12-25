@@ -1,6 +1,10 @@
 import type { CapabilityRegistry, ImageSettings, MediaFile } from "../types";
+import { isSeeThrough } from "./transparency";
 
-type ImageSource = Pick<MediaFile, "extension" | "hasAlpha" | "width" | "height">;
+type ImageSource = Pick<
+  MediaFile,
+  "extension" | "hasAlpha" | "transparent" | "width" | "height"
+>;
 type ImageFormat = ImageSettings["outputFormat"];
 export type ImageOutcome = "share" | "smaller" | "transparent";
 export const imageOutcomes: ImageOutcome[] = ["share", "smaller", "transparent"];
@@ -14,16 +18,16 @@ export function recommendedImageOutput(
   registry: CapabilityRegistry,
 ): ImageFormat | undefined {
   const extension = file.extension.replace(/^\./u, "").toLowerCase();
+  // What is see-through stays so, unless someone chooses otherwise.
+  const seeThrough = isSeeThrough(file);
   const preferred: ImageFormat[] =
-    extension === "png"
-      ? ["jpeg", "png", "webp"]
-      : extension === "webp"
-        ? file.hasAlpha
-          ? ["png", "webp"]
-          : ["jpeg", "png", "webp"]
-        : file.hasAlpha
-          ? ["webp", "png"]
-          : ["webp", "jpeg", "png"];
+    extension === "png" || extension === "webp"
+      ? seeThrough
+        ? ["png", "webp"]
+        : ["jpeg", "png", "webp"]
+      : seeThrough
+        ? ["webp", "png"]
+        : ["webp", "jpeg", "png"];
   return preferred.find((format) => available(format, registry));
 }
 
@@ -37,12 +41,12 @@ export function imageOutcomeSettings(
   const format: ImageFormat =
     outcome === "transparent"
       ? "png"
-      : outcome === "smaller" && file.hasAlpha
+      : outcome === "smaller" && isSeeThrough(file)
         ? available("webp", registry)
           ? "webp"
           : "png"
         : "jpeg";
-  if (!available(format, registry) || (outcome === "transparent" && !file.hasAlpha)) {
+  if (!available(format, registry) || (outcome === "transparent" && !isSeeThrough(file))) {
     return undefined;
   }
 

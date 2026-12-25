@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
 import {
+  appPage,
   environmentWithoutInheritedEngine,
   reserveLoopbackPort,
   sha256,
@@ -63,18 +64,15 @@ try {
   const endpoint = `http://127.0.0.1:${port}`;
   const target = await waitForWebViewTarget(endpoint, app);
   browser = await chromium.connectOverCDP(endpoint);
-  const page = browser
-    .contexts()
-    .flatMap((context) => context.pages())
-    .find((candidate) => candidate.url().includes("tauri.localhost"));
-  if (!page) throw new Error("Connected to WebView2, but Morflo's app target was not present.");
+  const page = await appPage(browser);
 
-  await page.getByRole("heading", { name: "Conversion queue" }).waitFor({ timeout: 30_000 });
-  await page.locator(".file-identity strong", { hasText: sourceName }).waitFor();
-  await page.getByText("JPEG has no transparency", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Convert", exact: true }).waitFor();
+  await page.getByRole("heading", { name: sourceName }).waitFor({ timeout: 30_000 });
+  // What is see-through stays so unless someone chooses otherwise.
+  await expect(page.getByRole("radio", { name: /^Keep transparency/ })).toBeChecked();
+  await page.getByRole("button", { name: "Save", exact: true }).waitFor();
   await page.screenshot({ path: join(runRoot, "01-native-ready.png") });
 
+  await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: "Open engine diagnostics" }).click();
   await page.getByRole("dialog", { name: "Local media engine" }).waitFor();
   await page.getByText("Ready to convert", { exact: true }).waitFor();
@@ -85,26 +83,34 @@ try {
   await page.screenshot({ path: join(runRoot, "02-native-diagnostics.png") });
   await page.getByRole("button", { name: "Close engine diagnostics" }).click();
 
-  await page.getByText("Manual settings", { exact: false }).click();
-  await page.getByRole("button", { name: "Keep transparency", exact: true }).click();
+  const label = async () =>
+    await page.getByRole("button", { name: "Change…", exact: true }).click();
+  await page.getByRole("radio", { name: /^Keep transparency/ }).click();
+  await label();
   await expect(page.getByRole("button", { name: "PNG. Keeps transparency" })).toHaveAttribute(
     "aria-pressed",
     "true",
   );
   await expect(page.getByLabel("Resize mode")).toHaveValue("original");
   await expect(page.getByText("JPEG has no transparency", { exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Easy to share", exact: true }).click();
+  await page.keyboard.press("Escape");
+  await page.getByRole("radio", { name: /^Easy to share/ }).click();
+  await page
+    .getByText("JPEG can’t be see-through", { exact: false })
+    .waitFor({ timeout: 60_000 });
+  await label();
   await expect(page.getByRole("button", { name: "JPEG. Easy to share" })).toHaveAttribute(
     "aria-pressed",
     "true",
   );
   await expect(page.getByLabel("Resize mode")).toHaveValue("original");
   await expect(page.getByText("JPEG has no transparency", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
   await page.screenshot({ path: join(runRoot, "02-native-image-outcomes.png") });
 
-  await page.getByRole("button", { name: "Convert", exact: true }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   const completed = page.getByRole("button", { name: `Reveal output for ${sourceName}` });
-  const failed = page.locator(".error-panel");
+  const failed = page.locator(".facts [role=alert]");
   const outcome = await Promise.race([
     completed.waitFor({ timeout: 120_000 }).then(() => "completed"),
     failed.waitFor({ timeout: 120_000 }).then(() => "failed"),
@@ -112,23 +118,14 @@ try {
   if (outcome === "failed") {
     await page.screenshot({ path: join(runRoot, "03-native-failed.png") });
     const message = await failed.innerText();
-    const technical = await failed.locator(".error-code code").textContent();
+    const technical = await failed.locator(".fold code").textContent();
     throw new Error(`Native conversion failed: ${message}\n${technical ?? ""}`);
   }
   await waitForFile(convertedOutput, 15_000);
-  const receiptHeading = page.getByRole("heading", { name: "Your JPEG is ready" });
-  await receiptHeading.waitFor();
-  const outputPreview = page.locator(".result-preview.has-preview img");
-  await outputPreview.waitFor({ timeout: 30_000 });
-  if ((await page.locator(".result-preview.has-alpha").count()) !== 0) {
-    throw new Error("The JPEG receipt incorrectly implied retained transparency.");
-  }
-  await outputPreview.evaluate((image) => {
-    if (typeof image.naturalWidth !== "number" || image.naturalWidth === 0) {
-      throw new Error("The bounded output preview did not decode.");
-    }
-  });
-  const receiptText = await page.locator(".completion-panel").innerText();
+  const saved = page.getByRole("region", { name: "Saved" });
+  await saved.waitFor();
+  expect((await saved.locator(".note.is-name").getAttribute("title")) ?? "").toMatch(/JPEG/);
+  const receiptText = await saved.innerText();
   await page.screenshot({ path: join(runRoot, "03-native-converted.png") });
 
   const sourceHashAfter = await sha256(sourcePath);
@@ -176,10 +173,7 @@ try {
     existingOutputPreserved: true,
     convertedOutput,
     outputProbe: JSON.parse(probe.stdout),
-    receiptHeading: await receiptHeading.textContent(),
     receiptText,
-    outputPreviewRendered: true,
-    outputPreviewCorrectlyOpaque: true,
     partialOutputsRemaining: leftovers.length,
     elapsedMs: Math.round(performance.now() - startedAt),
     screenshots: [

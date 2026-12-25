@@ -10,11 +10,12 @@ use tokio::{process::Command, sync::Semaphore, task::JoinSet};
 
 use crate::{
     domain::{
-        CapabilityRegistry, ConversionError, ConversionErrorCode, MediaFile, MediaKind,
-        PreviewAsset, StartJobRequest, StartupReport, StoryboardAsset,
+        CapabilityRegistry, ConversionError, ConversionErrorCode, JobProgressEvent, MediaFile,
+        MediaKind, OutcomePreview, OutcomePreviewRequest, PreviewAsset, StartJobRequest,
+        StartupReport, StoryboardAsset,
     },
-    preview,
-    probe::{failed_media_file, inspect_path},
+    outcome, preview,
+    probe::{failed_media_file, inspect_added, inspect_path},
     state::AppState,
 };
 
@@ -82,7 +83,7 @@ pub async fn inspect_files(
         let path = PathBuf::from(raw_path);
         tasks.spawn(async move {
             let result = match semaphore.acquire_owned().await {
-                Ok(_permit) => inspect_path(&engine, &path).await,
+                Ok(_permit) => inspect_added(&engine, &path).await,
                 Err(_) => Err(ConversionError::new(
                     ConversionErrorCode::EngineFailed,
                     "File inspection stopped",
@@ -139,7 +140,7 @@ pub async fn retry_inspection(
 ) -> Result<MediaFile, ConversionError> {
     let path = state.sources.failed_path(&job_id)?;
     let engine = state.engine.runtime().await?;
-    match inspect_path(&engine, &path).await {
+    match inspect_added(&engine, &path).await {
         Ok(mut source) => {
             source.media.id.clone_from(&job_id);
             let media = source.media.clone();
@@ -162,15 +163,50 @@ pub async fn start_job(
 ) -> Result<(), ConversionError> {
     let source = state.sources.get(&request.job_id)?;
     let engine = state.engine.runtime().await?;
+    // A preview is a convenience. It never competes with work that was asked for.
+    state.previews.cancel_any();
     state
         .jobs
-        .start(app, engine, source, request.settings)
+        .start(app, engine, source, request.run_id, request.settings)
         .await
 }
 
 #[tauri::command]
 pub fn cancel_job(state: State<'_, AppState>, job_id: String) -> Result<(), ConversionError> {
     state.jobs.cancel(&job_id)
+}
+
+/// How each job of this session ended, for a window that missed the event.
+#[tauri::command]
+pub fn job_endings(state: State<'_, AppState>) -> Result<Vec<JobProgressEvent>, ConversionError> {
+    state.jobs.endings()
+}
+
+/// Run the real conversion into a private temporary file and report what came
+/// out. Nothing is written beside the source.
+#[tauri::command]
+pub async fn preview_outcome(
+    state: State<'_, AppState>,
+    request: OutcomePreviewRequest,
+) -> Result<OutcomePreview, ConversionError> {
+    let source = state.sources.get(&request.job_id)?;
+    let engine = state.engine.runtime().await?;
+    state
+        .previews
+        .run(
+            &request.request_id,
+            &engine,
+            &source,
+            &request.settings,
+            request.with_pictures,
+            outcome::PREVIEW_TIME_LIMIT,
+        )
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_outcome_preview(state: State<'_, AppState>, request_id: String) {
+    state.previews.cancel(&request_id);
 }
 
 #[tauri::command]
@@ -182,6 +218,26 @@ pub async fn reveal_output(
     reveal_path(path).await
 }
 
+/// Opens the maker's page in the person's own browser. Only a click on
+/// the credit in Settings calls this; the address is fixed and Morflo fetches nothing.
+#[tauri::command]
+pub fn open_maker_page() -> bool {
+    const ADDRESS: &str = "https://github.com/snowyukitty";
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(ADDRESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
 #[tauri::command]
 pub fn forget_source(state: State<'_, AppState>, job_id: String) -> Result<(), ConversionError> {
     state.jobs.forget(&job_id)?;
@@ -191,6 +247,7 @@ pub fn forget_source(state: State<'_, AppState>, job_id: String) -> Result<(), C
 #[tauri::command]
 pub fn clear_session(state: State<'_, AppState>) -> Result<(), ConversionError> {
     state.jobs.clear()?;
+    state.previews.cancel_any();
     state.sources.clear()
 }
 

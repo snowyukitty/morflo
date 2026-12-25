@@ -63,6 +63,20 @@ export async function waitForWebViewTarget(endpoint, child) {
   throw new Error("Timed out waiting for Morflo's WebView2 debugging target.");
 }
 
+/** The page can be listed a moment before its address is known. */
+export async function appPage(browser) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const page = browser
+      .contexts()
+      .flatMap((context) => context.pages())
+      .find((candidate) => candidate.url().includes("tauri.localhost"));
+    if (page) return page;
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+  }
+  throw new Error("Connected to WebView2, but Morflo's app target was not present.");
+}
+
 export async function waitForFile(path, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

@@ -1,18 +1,14 @@
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::{Arc, Mutex},
-    time::Duration,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use tauri::{AppHandle, Emitter};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
-    process::Command,
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -21,13 +17,12 @@ use crate::{
         JobProgressEvent, JobStatus, MediaKind, OutputFormat, OutputSummary,
     },
     engine::EngineRuntime,
+    execution::{
+        Execution, ExecutionResult, ProgressSink, execute_plan, fingerprint, verify_output,
+    },
     output::{OutputReservations, ReservedOutput},
-    planner::{ConversionPlan, ConversionProgram, ConversionStage, plan_conversion},
-    probe,
+    planner::{ConversionPlan, plan_conversion},
 };
-
-const PROCESS_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
-const STDERR_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct JobManager {
@@ -40,13 +35,54 @@ struct JobManagerInner {
     outputs: OutputReservations,
     image_slots: Arc<Semaphore>,
     video_slots: Arc<Semaphore>,
+    /// Morflo is closing: what runs is cancelled and nothing new begins.
+    closing: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
 struct JobRecord {
+    run_id: String,
     status: JobStatus,
     cancellation: CancellationToken,
     output_path: Option<PathBuf>,
+    /// How it ended, for a window that missed being told.
+    ending: Option<JobProgressEvent>,
+}
+
+/// One run of a job. It signs everything the window is told about it, so news of
+/// an earlier run can never be taken for news of this one.
+#[derive(Clone)]
+struct Run {
+    app: AppHandle,
+    job_id: String,
+    run_id: String,
+}
+
+impl Run {
+    fn emit(&self, event: JobProgressEvent) {
+        emit(&self.app, signed(event, &self.run_id));
+    }
+
+    fn state(&self, status: JobStatus, phase: JobPhase) -> JobProgressEvent {
+        signed(
+            JobProgressEvent::state(&self.job_id, status, phase),
+            &self.run_id,
+        )
+    }
+}
+
+fn signed(mut event: JobProgressEvent, run_id: &str) -> JobProgressEvent {
+    run_id.clone_into(&mut event.run_id);
+    event
+}
+
+impl JobRecord {
+    fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            JobStatus::Queued | JobStatus::Running | JobStatus::Probing
+        )
+    }
 }
 
 impl JobManager {
@@ -57,6 +93,7 @@ impl JobManager {
                 outputs: OutputReservations::default(),
                 image_slots: Arc::new(Semaphore::new(3)),
                 video_slots: Arc::new(Semaphore::new(1)),
+                closing: AtomicBool::new(false),
             }),
         }
     }
@@ -66,11 +103,12 @@ impl JobManager {
         app: AppHandle,
         engine: Arc<EngineRuntime>,
         source: Arc<InspectedSource>,
+        run_id: String,
         settings: ConversionSettings,
     ) -> Result<(), ConversionError> {
         let job_id = source.media.id.clone();
-        let cancellation = self.begin(&job_id)?;
         let output_format = selected_output_format(&source, &settings)?;
+        let cancellation = self.begin(&job_id, &run_id)?;
         let output = match self.inner.outputs.reserve(
             &source.path,
             output_format,
@@ -101,14 +139,16 @@ impl JobManager {
             return Err(error);
         }
 
-        emit(
-            &app,
-            JobProgressEvent::state(&job_id, JobStatus::Queued, JobPhase::Waiting),
-        );
+        let run = Run {
+            app,
+            job_id,
+            run_id,
+        };
+        run.emit(run.state(JobStatus::Queued, JobPhase::Waiting));
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
             manager
-                .run(app, engine, source, plan, output, cancellation)
+                .run(run, engine, source, plan, output, cancellation)
                 .await;
         });
         Ok(())
@@ -130,6 +170,35 @@ impl JobManager {
             record.cancellation.cancel();
         }
         Ok(())
+    }
+
+    /// Cancel everything and refuse new work, because Morflo is closing.
+    pub fn close(&self) {
+        // Set under the lock `begin` takes, so no job slips in behind it.
+        let Ok(jobs) = self.inner.jobs.lock() else {
+            return;
+        };
+        self.inner.closing.store(true, Ordering::Relaxed);
+        for record in jobs.values().filter(|record| record.is_active()) {
+            record.cancellation.cancel();
+        }
+    }
+
+    /// Nothing runs any more, and every unfinished file has been removed.
+    pub fn is_idle(&self) -> bool {
+        self.inner
+            .jobs
+            .lock()
+            .is_ok_and(|jobs| !jobs.values().any(JobRecord::is_active))
+    }
+
+    /// How each job that has ended did so.
+    pub fn endings(&self) -> Result<Vec<JobProgressEvent>, ConversionError> {
+        let jobs = self.inner.jobs.lock().map_err(job_store_error)?;
+        Ok(jobs
+            .values()
+            .filter_map(|record| record.ending.clone())
+            .collect())
     }
 
     pub fn output_path(&self, job_id: &str) -> Result<PathBuf, ConversionError> {
@@ -179,40 +248,39 @@ impl JobManager {
 
     async fn run(
         &self,
-        app: AppHandle,
+        run: Run,
         engine: Arc<EngineRuntime>,
         source: Arc<InspectedSource>,
         plan: ConversionPlan,
         output: ReservedOutput,
         cancellation: CancellationToken,
     ) {
-        let job_id = source.media.id.clone();
         let permit = match self.acquire_slot(source.media.kind, &cancellation).await {
             Ok(Some(permit)) => permit,
             Ok(None) => {
                 plan.cleanup_temporary_paths();
                 output.cleanup_partial();
-                self.finish_canceled(&app, &job_id);
+                self.finish_canceled(&run);
                 return;
             }
             Err(error) => {
                 plan.cleanup_temporary_paths();
                 output.cleanup_partial();
-                self.finish_failed(&app, &job_id, error);
+                self.finish_failed(&run, error);
                 return;
             }
         };
 
-        self.set_status(&job_id, JobStatus::Running);
-        let result = execute_plan(
-            &app,
-            &job_id,
-            &engine,
-            &source,
-            &plan,
-            &output,
-            &cancellation,
-        )
+        self.set_status(&run.job_id, JobStatus::Running);
+        let listener = run.clone();
+        let result = execute_plan(&Execution {
+            progress: ProgressSink::new(move |event| listener.emit(event)),
+            engine: &engine,
+            source: &source,
+            plan: &plan,
+            output: &output,
+            cancellation: &cancellation,
+        })
         .await;
         drop(permit);
         plan.cleanup_temporary_paths();
@@ -220,32 +288,44 @@ impl JobManager {
         match result {
             Ok(ExecutionResult::Canceled) => {
                 output.cleanup_partial();
-                self.finish_canceled(&app, &job_id);
+                self.finish_canceled(&run);
             }
             Ok(ExecutionResult::Completed) => {
-                emit(
-                    &app,
-                    JobProgressEvent::state(&job_id, JobStatus::Running, JobPhase::Finalizing),
-                );
-                match validate_and_publish(&engine, &plan, &output).await {
+                run.emit(run.state(JobStatus::Running, JobPhase::Finalizing));
+                match validate_and_publish(&engine, &plan, &output, &cancellation).await {
                     Ok(summary) => {
-                        self.finish_succeeded(&app, &job_id, &output, summary);
+                        self.finish_succeeded(&run, &output, summary);
                     }
                     Err(error) => {
                         output.cleanup_partial();
-                        self.finish_failed(&app, &job_id, error);
+                        if cancellation.is_cancelled() {
+                            self.finish_canceled(&run);
+                        } else {
+                            self.finish_failed(&run, error);
+                        }
                     }
                 }
             }
             Err(error) => {
                 output.cleanup_partial();
-                self.finish_failed(&app, &job_id, error);
+                self.finish_failed(&run, error);
             }
         }
     }
 
-    fn begin(&self, job_id: &str) -> Result<CancellationToken, ConversionError> {
+    pub(crate) fn begin(
+        &self,
+        job_id: &str,
+        run_id: &str,
+    ) -> Result<CancellationToken, ConversionError> {
         let mut jobs = self.inner.jobs.lock().map_err(job_store_error)?;
+        if self.inner.closing.load(Ordering::Relaxed) {
+            return Err(ConversionError::new(
+                ConversionErrorCode::Canceled,
+                "Conversion canceled",
+                "Morflo is closing. Nothing was started.",
+            ));
+        }
         if jobs.get(job_id).is_some_and(|record| {
             matches!(
                 record.status,
@@ -260,9 +340,11 @@ impl JobManager {
         jobs.insert(
             job_id.to_owned(),
             JobRecord {
+                run_id: run_id.to_owned(),
                 status: JobStatus::Queued,
                 cancellation: cancellation.clone(),
                 output_path: None,
+                ending: None,
             },
         );
         Ok(cancellation)
@@ -304,42 +386,41 @@ impl JobManager {
         }
     }
 
-    fn finish_succeeded(
-        &self,
-        app: &AppHandle,
-        job_id: &str,
-        output: &ReservedOutput,
-        summary: OutputSummary,
-    ) {
-        if let Ok(mut jobs) = self.inner.jobs.lock()
-            && let Some(record) = jobs.get_mut(job_id)
-        {
-            record.status = JobStatus::Succeeded;
-            record.output_path = Some(output.final_path.clone());
-        }
-        let mut event = JobProgressEvent::state(job_id, JobStatus::Succeeded, JobPhase::Converted);
+    fn finish_succeeded(&self, run: &Run, output: &ReservedOutput, summary: OutputSummary) {
+        let mut event = run.state(JobStatus::Succeeded, JobPhase::Converted);
         event.progress = Some(1.0);
         event.output = Some(summary);
-        emit(app, event);
+        self.record_ending(&event, Some(output.final_path.clone()));
+        run.emit(event);
     }
 
-    fn finish_failed(&self, app: &AppHandle, job_id: &str, error: ConversionError) {
-        self.set_status(job_id, JobStatus::Failed);
-        let mut event =
-            JobProgressEvent::state(job_id, JobStatus::Failed, JobPhase::NeedsAttention);
+    fn finish_failed(&self, run: &Run, error: ConversionError) {
+        let mut event = run.state(JobStatus::Failed, JobPhase::NeedsAttention);
         event.error = Some(error);
-        emit(app, event);
+        self.record_ending(&event, None);
+        run.emit(event);
     }
 
-    fn finish_canceled(&self, app: &AppHandle, job_id: &str) {
-        self.set_status(job_id, JobStatus::Canceled);
-        let mut event = JobProgressEvent::state(job_id, JobStatus::Canceled, JobPhase::Canceled);
+    fn finish_canceled(&self, run: &Run) {
+        let mut event = run.state(JobStatus::Canceled, JobPhase::Canceled);
         event.error = Some(ConversionError::new(
             ConversionErrorCode::Canceled,
             "Conversion canceled",
             "The source stayed untouched and the temporary output was removed.",
         ));
-        emit(app, event);
+        self.record_ending(&event, None);
+        run.emit(event);
+    }
+
+    fn record_ending(&self, event: &JobProgressEvent, output_path: Option<PathBuf>) {
+        if let Ok(mut jobs) = self.inner.jobs.lock()
+            && let Some(record) = jobs.get_mut(&event.job_id)
+            && record.run_id == event.run_id
+        {
+            record.status = event.status;
+            record.output_path = output_path;
+            record.ending = Some(event.clone());
+        }
     }
 
     fn remove_record(&self, job_id: &str) {
@@ -355,227 +436,13 @@ impl Default for JobManager {
     }
 }
 
-enum ExecutionResult {
-    Completed,
-    Canceled,
-}
-
-struct ExecutionContext<'a> {
-    app: &'a AppHandle,
-    job_id: &'a str,
-    engine: &'a EngineRuntime,
-    source: &'a InspectedSource,
-    plan: &'a ConversionPlan,
-    output: &'a ReservedOutput,
-    cancellation: &'a CancellationToken,
-}
-
-async fn execute_plan(
-    app: &AppHandle,
-    job_id: &str,
-    engine: &EngineRuntime,
-    source: &InspectedSource,
-    plan: &ConversionPlan,
-    output: &ReservedOutput,
-    cancellation: &CancellationToken,
-) -> Result<ExecutionResult, ConversionError> {
-    let stages = match &plan.program {
-        ConversionProgram::Native(task) => {
-            return execute_native(app, job_id, task, cancellation).await;
-        }
-        ConversionProgram::Engine(stages) => stages,
-    };
-    if stages.is_empty() {
-        return Err(ConversionError::new(
-            ConversionErrorCode::EngineFailed,
-            "Conversion plan is empty",
-            "Restart Morflo and try this conversion again.",
-        ));
-    }
-    let context = ExecutionContext {
-        app,
-        job_id,
-        engine,
-        source,
-        plan,
-        output,
-        cancellation,
-    };
-    for stage in stages {
-        emit(
-            app,
-            JobProgressEvent::state(job_id, JobStatus::Running, stage.phase),
-        );
-        match execute_stage(&context, stage).await? {
-            ExecutionResult::Completed => {}
-            ExecutionResult::Canceled => return Ok(ExecutionResult::Canceled),
-        }
-    }
-    Ok(ExecutionResult::Completed)
-}
-
-/// Run one conversion on Morflo's built-in image engine.
-///
-/// There is no child process to terminate here, and no progress channel to
-/// read: a single image encodes as one bounded unit of work. Cancellation is
-/// therefore observed around that unit rather than inside it. The in-flight
-/// encode is always awaited before returning, because abandoning it would let a
-/// background thread keep writing to a partial file the caller is about to
-/// delete.
-async fn execute_native(
-    app: &AppHandle,
-    job_id: &str,
-    task: &crate::image_engine::NativeImageTask,
-    cancellation: &CancellationToken,
-) -> Result<ExecutionResult, ConversionError> {
-    if cancellation.is_cancelled() {
-        return Ok(ExecutionResult::Canceled);
-    }
-    emit(
-        app,
-        JobProgressEvent::state(job_id, JobStatus::Running, JobPhase::Encoding),
-    );
-
-    let owned = task.clone();
-    let outcome = tokio::task::spawn_blocking(move || crate::image_engine::convert(&owned))
-        .await
-        .map_err(|error| {
-            ConversionError::new(
-                ConversionErrorCode::EngineFailed,
-                "Conversion process was interrupted",
-                "Morflo's built-in image engine stopped unexpectedly.",
-            )
-            .with_details(error.to_string())
-        })?;
-
-    if cancellation.is_cancelled() {
-        return Ok(ExecutionResult::Canceled);
-    }
-    outcome?;
-
-    let mut event = JobProgressEvent::state(job_id, JobStatus::Running, JobPhase::Encoding);
-    event.progress = Some(1.0);
-    emit(app, event);
-    Ok(ExecutionResult::Completed)
-}
-
-async fn execute_stage(
-    context: &ExecutionContext<'_>,
-    stage: &ConversionStage,
-) -> Result<ExecutionResult, ConversionError> {
-    let mut command = crate::engine_process::engine_command(&context.engine.media()?.ffmpeg);
-    command
-        .args(&stage.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_process_group(&mut command);
-    let mut child = command.spawn().map_err(|error| {
-        ConversionError::new(
-            ConversionErrorCode::EngineFailed,
-            "Conversion could not start",
-            "The local media engine could not start this job.",
-        )
-        .with_details(error.to_string())
-    })?;
-    let process_id = child.id();
-    let stdout = child.stdout.take().ok_or_else(|| {
-        ConversionError::new(
-            ConversionErrorCode::EngineFailed,
-            "Conversion progress is unavailable",
-            "The local engine did not provide its progress channel.",
-        )
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        ConversionError::new(
-            ConversionErrorCode::EngineFailed,
-            "Conversion diagnostics are unavailable",
-            "The local engine did not provide its diagnostic channel.",
-        )
-    })?;
-
-    let progress_task = tokio::spawn(read_progress(
-        stdout,
-        context.app.clone(),
-        context.job_id.to_owned(),
-        stage.phase,
-        stage.duration_seconds,
-        stage.progress_start,
-        stage.progress_span,
-    ));
-    let stderr_task = tokio::spawn(read_limited(stderr, STDERR_LIMIT));
-
-    let (was_canceled, status) = tokio::select! {
-        result = child.wait() => (false, result),
-        () = context.cancellation.cancelled() => {
-            terminate_process_tree(process_id, false).await;
-            let status = match timeout(PROCESS_EXIT_TIMEOUT, child.wait()).await {
-                Ok(result) => result,
-                Err(_) => {
-                    terminate_process_tree(process_id, true).await;
-                    let _ = child.kill().await;
-                    child.wait().await
-                }
-            };
-            (true, status)
-        }
-    };
-    let status = status.map_err(|error| {
-        ConversionError::new(
-            ConversionErrorCode::EngineFailed,
-            "Conversion process was interrupted",
-            "The local media engine stopped unexpectedly.",
-        )
-        .with_details(error.to_string())
-    })?;
-    let _ = progress_task.await;
-    let stderr = stderr_task.await.unwrap_or_default();
-
-    if was_canceled {
-        return Ok(ExecutionResult::Canceled);
-    }
-    if !status.success() {
-        return Err(map_engine_failure(
-            &stderr,
-            &context.source.path,
-            &context.output.partial_path,
-            &context.plan.temporary_paths,
-        ));
-    }
-    Ok(ExecutionResult::Completed)
-}
-
 async fn validate_and_publish(
     engine: &EngineRuntime,
     plan: &ConversionPlan,
     output: &ReservedOutput,
+    cancellation: &CancellationToken,
 ) -> Result<OutputSummary, ConversionError> {
-    let inspected = probe::inspect_path(engine, &output.partial_path).await?;
-    let expected_kind = match plan.output_format {
-        OutputFormat::Mp4 | OutputFormat::Webm => MediaKind::Video,
-        OutputFormat::Png
-        | OutputFormat::Jpeg
-        | OutputFormat::Webp
-        | OutputFormat::Avif
-        | OutputFormat::Ico
-        | OutputFormat::Gif => MediaKind::Image,
-    };
-    if inspected.media.kind != expected_kind
-        || !matches_expected_format(&inspected, plan.output_format)
-    {
-        return Err(ConversionError::new(
-            ConversionErrorCode::EngineFailed,
-            "The converted output could not be verified",
-            "Morflo removed the incomplete temporary result and did not publish it.",
-        )
-        .with_details(format!(
-            "Expected {:?}; detected container '{}' with codec '{}'.",
-            plan.output_format,
-            inspected.format_name,
-            inspected.primary_codec.as_deref().unwrap_or("unknown")
-        )));
-    }
+    let inspected = verify_output(engine, plan, output, cancellation).await?;
     let summary = OutputSummary {
         name: output.display_name(),
         format: plan.output_format,
@@ -584,85 +451,21 @@ async fn validate_and_publish(
         width: inspected.media.width,
         height: inspected.media.height,
         duration_seconds: inspected.media.duration_seconds,
+        fingerprint: if inspected.media.kind == MediaKind::Image {
+            fingerprint(&output.partial_path, cancellation).await
+        } else {
+            None
+        },
     };
+    if cancellation.is_cancelled() {
+        return Err(ConversionError::new(
+            ConversionErrorCode::Canceled,
+            "Conversion canceled",
+            "The temporary output was not published.",
+        ));
+    }
     output.finalize()?;
     Ok(summary)
-}
-
-/// Confirm a published file really is the format that was asked for.
-///
-/// Morflo has two inspectors and they name containers differently: FFprobe
-/// reports demuxer names such as `png_pipe`, while the built-in image engine
-/// reports the decoded container directly as `png`. Both vocabularies are
-/// accepted here rather than making one engine imitate the other's labels,
-/// which would hide which inspector actually produced the evidence.
-fn matches_expected_format(source: &InspectedSource, format: OutputFormat) -> bool {
-    let names = source.format_name.split(',').collect::<Vec<_>>();
-    let codec = source.primary_codec.as_deref();
-    match format {
-        OutputFormat::Png => {
-            names.iter().any(|name| matches!(*name, "png_pipe" | "png")) && codec == Some("png")
-        }
-        OutputFormat::Jpeg => {
-            names
-                .iter()
-                .any(|name| matches!(*name, "image2" | "jpeg_pipe" | "jpeg"))
-                && codec == Some("mjpeg")
-        }
-        OutputFormat::Webp => names.contains(&"webp_pipe") && codec == Some("webp"),
-        OutputFormat::Avif => {
-            (names.contains(&"avif") || names.contains(&"mov") || names.contains(&"mp4"))
-                && codec == Some("av1")
-        }
-        OutputFormat::Ico => names.contains(&"ico") && matches!(codec, Some("png" | "bmp" | "ico")),
-        OutputFormat::Mp4 => {
-            names.iter().any(|name| matches!(*name, "mov" | "mp4")) && codec == Some("h264")
-        }
-        OutputFormat::Webm => {
-            names
-                .iter()
-                .any(|name| matches!(*name, "matroska" | "webm"))
-                && codec == Some("vp9")
-        }
-        OutputFormat::Gif => names.contains(&"gif") && codec == Some("gif"),
-    }
-}
-
-async fn read_progress(
-    stdout: impl AsyncRead + Unpin,
-    app: AppHandle,
-    job_id: String,
-    phase: JobPhase,
-    duration_seconds: Option<f64>,
-    progress_start: f64,
-    progress_span: f64,
-) {
-    let mut lines = BufReader::new(stdout).lines();
-    let mut parser = crate::progress::ProgressParser::new(duration_seconds);
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(progress) = parser.push_line(&line) {
-            let mut event = JobProgressEvent::state(&job_id, JobStatus::Running, phase);
-            event.progress = Some((progress_start + progress * progress_span).clamp(0.0, 1.0));
-            emit(&app, event);
-        }
-    }
-}
-
-async fn read_limited(mut input: impl AsyncRead + Unpin, limit: usize) -> Vec<u8> {
-    let mut retained = Vec::new();
-    let mut chunk = [0_u8; 4_096];
-    loop {
-        match input.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                retained.extend_from_slice(&chunk[..read]);
-                if retained.len() > limit {
-                    retained.drain(..retained.len() - limit);
-                }
-            }
-        }
-    }
-    retained
 }
 
 fn selected_output_format(
@@ -680,7 +483,10 @@ fn selected_output_format(
     }
 }
 
-fn plausible_space_requirement(source: &InspectedSource, settings: &ConversionSettings) -> u64 {
+pub(crate) fn plausible_space_requirement(
+    source: &InspectedSource,
+    settings: &ConversionSettings,
+) -> u64 {
     const MIB: u64 = 1024 * 1024;
     let source_allowance = source.media.size_bytes.saturating_mul(2);
     match source.media.kind {
@@ -715,61 +521,6 @@ fn plausible_space_requirement(source: &InspectedSource, settings: &ConversionSe
     }
 }
 
-fn map_engine_failure(
-    stderr: &[u8],
-    source: &Path,
-    partial: &Path,
-    temporary_paths: &[PathBuf],
-) -> ConversionError {
-    let raw = String::from_utf8_lossy(stderr);
-    let lower = raw.to_ascii_lowercase();
-    let (code, title, message) = if lower.contains("no space left on device") {
-        (
-            ConversionErrorCode::InsufficientSpace,
-            "Not enough free space",
-            "Free some space or choose another output folder, then try again.",
-        )
-    } else if lower.contains("permission denied") || lower.contains("access is denied") {
-        (
-            ConversionErrorCode::PermissionDenied,
-            "The output could not be written",
-            "Check the destination permissions or choose another folder.",
-        )
-    } else if lower.contains("unknown encoder") || lower.contains("encoder not found") {
-        (
-            ConversionErrorCode::UnsupportedCodec,
-            "The required codec is unavailable",
-            "The detected local media engine cannot create this result.",
-        )
-    } else if lower.contains("invalid data") || lower.contains("corrupt") {
-        (
-            ConversionErrorCode::DamagedInput,
-            "The source could not be decoded",
-            "The file appears incomplete or damaged.",
-        )
-    } else {
-        (
-            ConversionErrorCode::EngineFailed,
-            "Conversion did not finish",
-            "The local media engine stopped before a valid output was ready.",
-        )
-    };
-    let source_name = source
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "source".to_owned());
-    let mut details = raw.replace(
-        source.to_string_lossy().as_ref(),
-        &format!("<source>/{source_name}"),
-    );
-    details = details.replace(partial.to_string_lossy().as_ref(), "<temporary-output>");
-    for temporary in temporary_paths {
-        details = details.replace(temporary.to_string_lossy().as_ref(), "<temporary-output>");
-    }
-    ConversionError::new(code, title, message)
-        .with_details(details.chars().take(8_000).collect::<String>())
-}
-
 fn job_store_error<T>(_: std::sync::PoisonError<T>) -> ConversionError {
     ConversionError::new(
         ConversionErrorCode::EngineFailed,
@@ -784,43 +535,6 @@ fn emit(app: &AppHandle, event: JobProgressEvent) {
     }
 }
 
-#[cfg(unix)]
-fn configure_process_group(command: &mut Command) {
-    command.process_group(0);
-}
-
-#[cfg(windows)]
-fn configure_process_group(command: &mut Command) {
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-}
-
-#[cfg(unix)]
-async fn terminate_process_tree(process_id: Option<u32>, force: bool) {
-    let Some(process_id) = process_id.and_then(|value| i32::try_from(value).ok()) else {
-        return;
-    };
-    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    // SAFETY: the child was launched as a new process group whose id is its positive process id.
-    let _ = unsafe { libc::kill(-process_id, signal) };
-}
-
-#[cfg(windows)]
-async fn terminate_process_tree(process_id: Option<u32>, _force: bool) {
-    let Some(process_id) = process_id else {
-        return;
-    };
-    let process_id = process_id.to_string();
-    let mut command = Command::new("taskkill.exe");
-    command
-        .args(["/PID", &process_id, "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let _ = timeout(PROCESS_EXIT_TIMEOUT, command.status()).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,6 +543,7 @@ mod tests {
         JobPhase, JobStatus, LoopBehavior, MediaFile, MediaWarning, MetadataPolicy, Quality,
         ResizeMode, Resolution, VideoSettings,
     };
+    use crate::probe;
 
     fn inspected(format_name: &str, codec: &str) -> InspectedSource {
         InspectedSource {
@@ -845,6 +560,7 @@ mod tests {
                 height: Some(10),
                 duration_seconds: None,
                 has_alpha: Some(false),
+                transparent: None,
                 animated: Some(false),
                 video_codec: None,
                 video_tracks: None,
@@ -861,33 +577,10 @@ mod tests {
             path: PathBuf::from("sample.tmp"),
             format_name: format_name.to_owned(),
             primary_codec: Some(codec.to_owned()),
+            pixel_format: None,
             primary_stream_index: 0,
             alpha_stream_index: None,
         }
-    }
-
-    #[test]
-    fn validates_probe_format_against_requested_output() {
-        assert!(matches_expected_format(
-            &inspected("png_pipe", "png"),
-            OutputFormat::Png
-        ));
-        assert!(!matches_expected_format(
-            &inspected("png_pipe", "png"),
-            OutputFormat::Jpeg
-        ));
-        assert!(matches_expected_format(
-            &inspected("matroska,webm", "vp9"),
-            OutputFormat::Webm
-        ));
-        assert!(matches_expected_format(
-            &inspected("image2", "mjpeg"),
-            OutputFormat::Jpeg
-        ));
-        assert!(!matches_expected_format(
-            &inspected("image2", "png"),
-            OutputFormat::Jpeg
-        ));
     }
 
     #[test]
@@ -902,6 +595,7 @@ mod tests {
             width: Some(640),
             height: Some(480),
             duration_seconds: None,
+            fingerprint: None,
         });
 
         let value = serde_json::to_value(event).expect("serialize output event");
@@ -915,13 +609,62 @@ mod tests {
     }
 
     #[test]
-    fn free_space_allowance_accounts_for_decoded_images_and_gif_frames() {
-        let mut source = inspected("png_pipe", "png");
-        source.media.size_bytes = 4 * 1024 * 1024;
-        source.media.width = Some(4_000);
-        source.media.height = Some(3_000);
-        let mut settings = ConversionSettings {
+    fn closing_cancels_what_runs_and_starts_nothing_new() {
+        let jobs = JobManager::new();
+        let running = jobs.begin("running", "first").expect("begin a job");
+        assert!(!jobs.is_idle());
+        jobs.close();
+        assert!(running.is_cancelled());
+        // It counts as busy until its files are gone and it has said so.
+        assert!(!jobs.is_idle());
+        assert!(jobs.begin("late", "first").is_err());
+        let event = signed(
+            JobProgressEvent::state("running", JobStatus::Canceled, JobPhase::Canceled),
+            "first",
+        );
+        jobs.record_ending(&event, None);
+        assert!(jobs.is_idle());
+    }
+
+    #[test]
+    fn an_ending_belongs_to_one_run() {
+        let jobs = JobManager::new();
+        let ending = |run_id| {
+            signed(
+                JobProgressEvent::state("job", JobStatus::Canceled, JobPhase::Canceled),
+                run_id,
+            )
+        };
+        jobs.begin("job", "first").expect("begin a job");
+        jobs.record_ending(&ending("first"), None);
+        assert_eq!(jobs.endings().unwrap()[0].run_id, "first");
+        jobs.begin("job", "second").expect("begin it again");
+        jobs.record_ending(&ending("first"), None);
+        assert!(jobs.endings().unwrap().is_empty());
+        assert!(!jobs.is_idle());
+    }
+
+    #[test]
+    fn an_ending_can_be_read_again_until_the_job_starts_over() {
+        let jobs = JobManager::new();
+        jobs.begin("job", "first").expect("begin a job");
+        assert!(jobs.endings().unwrap().is_empty());
+        let event = signed(
+            JobProgressEvent::state("job", JobStatus::Canceled, JobPhase::Canceled),
+            "first",
+        );
+        jobs.record_ending(&event, None);
+        let endings = jobs.endings().unwrap();
+        assert_eq!(endings.len(), 1);
+        assert_eq!(endings[0].status, JobStatus::Canceled);
+        jobs.begin("job", "first").expect("begin it again");
+        assert!(jobs.endings().unwrap().is_empty());
+    }
+
+    fn test_settings() -> ConversionSettings {
+        ConversionSettings {
             image: ImageSettings {
+                max_output_bytes: None,
                 output_format: OutputFormat::Png,
                 quality: Quality::Balanced,
                 resize_mode: ResizeMode::Original,
@@ -931,8 +674,10 @@ mod tests {
                 background: "#F5F1E8".to_owned(),
                 metadata: MetadataPolicy::Remove,
                 animation: AnimationPolicy::Ask,
+                incomplete: crate::domain::IncompletePolicy::Ask,
             },
             video: VideoSettings {
+                max_output_bytes: None,
                 output_format: OutputFormat::Mp4,
                 resolution: Resolution::Original,
                 quality: Quality::Balanced,
@@ -950,7 +695,16 @@ mod tests {
             destination: DestinationMode::Same,
             destination_path: None,
             collision_policy: CollisionPolicy::Suffix,
-        };
+        }
+    }
+
+    #[test]
+    fn free_space_allowance_accounts_for_decoded_images_and_gif_frames() {
+        let mut source = inspected("png_pipe", "png");
+        source.media.size_bytes = 4 * 1024 * 1024;
+        source.media.width = Some(4_000);
+        source.media.height = Some(3_000);
+        let mut settings = test_settings();
 
         assert_eq!(
             plausible_space_requirement(&source, &settings),
@@ -964,57 +718,55 @@ mod tests {
         assert!(plausible_space_requirement(&source, &settings) > 128 * 1024 * 1024);
     }
 
-    #[cfg(feature = "real-engine")]
     #[tokio::test]
-    #[ignore = "requires a compatible real FFmpeg/ffprobe pair"]
-    async fn real_process_tree_cancellation_stops_the_encoder_promptly() {
-        let engine = crate::engine::EngineService::new()
-            .runtime()
+    async fn publication_checks_measured_bytes_and_cancellation_before_finalizing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.png");
+        let image = image::RgbImage::from_fn(128, 128, |x, y| {
+            image::Rgb([x as u8, y as u8, (x * y) as u8])
+        });
+        image.save(&path).unwrap();
+        let engine = EngineRuntime::native_only("test".to_owned());
+        let source = probe::inspect_path(&engine, &path).await.unwrap();
+        let outputs = OutputReservations::default();
+        let output = outputs
+            .reserve(
+                &path,
+                OutputFormat::Jpeg,
+                DestinationMode::Same,
+                None,
+                CollisionPolicy::Suffix,
+            )
+            .unwrap();
+        image
+            .save_with_format(&output.partial_path, image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut settings = test_settings();
+        settings.image.output_format = OutputFormat::Jpeg;
+        settings.image.max_output_bytes = Some(1_000);
+        let plan = plan_conversion(&engine, &source, &settings, &output).unwrap();
+        let error = validate_and_publish(&engine, &plan, &output, &CancellationToken::new())
             .await
-            .expect("discover compatible real engine");
-        let tools = engine
-            .media()
-            .expect("a real engine run requires the media tools");
-        let mut command = crate::engine_process::engine_command(&tools.ffmpeg);
-        command
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-re",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=s=1280x720:r=30:d=120",
-                "-c:v",
-                "libvpx-vp9",
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_process_group(&mut command);
-        let mut child = command.spawn().expect("spawn cancellable real encoder");
-        let process_id = child.id();
-        tokio::time::sleep(Duration::from_millis(350)).await;
-
-        let started = std::time::Instant::now();
-        terminate_process_tree(process_id, false).await;
-        let status = match timeout(Duration::from_secs(2), child.wait()).await {
-            Ok(result) => result.expect("wait for canceled encoder"),
-            Err(_) => {
-                terminate_process_tree(process_id, true).await;
-                let _ = child.kill().await;
-                panic!("real encoder did not stop within two seconds");
-            }
-        };
-        assert!(!status.success());
-        let elapsed = started.elapsed();
-        eprintln!("cancellation_ms={}", elapsed.as_millis());
-        assert!(elapsed < Duration::from_secs(2));
+            .unwrap_err();
+        assert_eq!(error.code, ConversionErrorCode::SizeLimitUnreachable);
+        assert!(!output.final_path.exists());
+        settings.image.max_output_bytes = Some(1_000_000);
+        let plan = plan_conversion(&engine, &source, &settings, &output).unwrap();
+        let canceled = CancellationToken::new();
+        canceled.cancel();
+        let error = validate_and_publish(&engine, &plan, &output, &canceled)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ConversionErrorCode::Canceled);
+        assert!(!output.final_path.exists());
+        let summary = validate_and_publish(&engine, &plan, &output, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&output.final_path).unwrap().len(),
+            summary.size_bytes
+        );
+        assert!(summary.size_bytes <= 1_000_000);
+        assert!(!output.partial_path.exists());
     }
 }

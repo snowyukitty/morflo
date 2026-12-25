@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "licenses/THIRD-PARTY-LICENSES.txt": "licenses/THIRD-PARTY-LICENSES.txt",
+      "../LICENSE-MIT": "licenses/Morflo-LICENSE-MIT.txt",
+      "../LICENSE-APACHE": "licenses/Morflo-LICENSE-APACHE.txt"
+    }
+  }
+}

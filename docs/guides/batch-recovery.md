@@ -1,13 +1,13 @@
 # Finish a batch after an interruption
 
 A failed or canceled file does not erase the other results. Morflo keeps each
-successful output in the conversion ledger, with its measured size and Reveal
+successful output in the list of files, with its measured size and **Reveal**
 action. Originals stay unchanged.
 
 ## Find what still needs work
 
-Use **Needs attention** above the ledger to show only failed and canceled files.
-The number beside each filter is a count for the entire queue. **Completed**
+Choose **See all**, then use **Needs attention** above the files to show only failed and canceled files.
+The number beside each filter is a count for the entire queue. **Saved**
 shows successful conversions; **All files** restores the whole queue.
 
 The measured total always compares the same successful-file subset of the whole
@@ -32,7 +32,7 @@ only selected, visible, inactive rows; it does not delete source or output files
 4. Prepared files return to **All files**, selected for review. Check format,
    destination, transparency and animation choices. Preparing retries never starts
    conversion or grants first-frame consent.
-5. Choose **Convert**. Its count covers **all ready files in the entire queue**,
+5. Choose **Save**. Its count covers **all ready files in the entire queue**,
    including any hidden or unselected ready files. Completed files are not rerun.
 
 Bulk retry preparation is unavailable while conversion or inspection is active.
@@ -45,7 +45,7 @@ the queue was cleared. Choose **Show all files** to return.
   retrying, or remove the row and add the file from its new location.
 - **Damaged input:** retrying cannot repair corrupt media. Keep the original,
   obtain a readable copy if possible, and add that copy separately.
-- **Video engine unavailable:** use **Set up video conversion**, select a trusted
+- **Video engine unavailable:** use **How to add FFmpeg**, select a trusted
   compatible FFmpeg/ffprobe pair, and retry inspection. Built-in image conversion
   remains available without that pair.
 - **Canceled conversion:** review the unchanged settings and prepare a retry.

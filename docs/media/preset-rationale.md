@@ -9,16 +9,17 @@ Primary labels are `Smaller`, `Balanced`, and `Best quality`. They map to encode
 - **Best quality** reduces loss but does not claim losslessness unless the format is lossless.
 - PNG and ICO are lossless; their primary quality control is therefore omitted.
 
+The built-in engine writes JPEG at quality 78 / 85 / 93 and WebP at 70 / 82 / 92 for Smaller / Balanced / Best quality. The WebP encoder and the measurements behind it are in [ADR 0008](../architecture/decisions/0008-libwebp-and-measured-previews.md).
+
 AVIF uses the validated `libaom-av1` adapter only: CRF 40 / 30 / 20 for Smaller / Balanced / Best quality and `cpu-used 6` for a practical desktop encode. Transparent input is represented as a color stream plus a grayscale auxiliary alpha stream, matching the [official FFmpeg AVIF muxer contract](https://ffmpeg.org/ffmpeg-formats.html#avif). Other AV1 encoders remain unavailable until their option mapping and output have independent fixture evidence.
 
 ICO always creates one PNG-compressed container with 16, 32, 48, and 256 px entries. Images are fitted and transparently padded rather than stretched or cropped.
 
-Metadata defaults to **Remove metadata** for privacy, stated beside the control. Visual orientation is applied before removal. `Preserve metadata` maps what the engine can carry, but Morflo does not promise byte-identical EXIF or ICC preservation across formats.
+Metadata defaults to **Remove metadata** for privacy, stated beside the control. Visual orientation is applied before removal. `Preserve metadata` maps what the engine can carry, but Morflo does not promise byte-identical EXIF or ICC preservation across formats. The ICC colour profile is kept in JPEG, PNG and WebP even when metadata is removed, because without it a wide-gamut photo changes colour. The built-in engine, and Morflo's own step after an FFmpeg WebP encode, copy only its colour data; FFmpeg copies the whole profile into JPEG and PNG, including any device name in it. AVIF output loses it.
 
-Image recommendations use the active capability registry. PNG begins with JPEG
-and its visible alpha decision; JPEG begins with WebP when available and JPEG
-otherwise. Transparent WebP begins with PNG, and opaque WebP begins with JPEG.
-Other alpha images prefer WebP then PNG; opaque images prefer WebP then JPEG
+Image recommendations use the active capability registry. A see-through PNG
+or WebP begins with PNG, and an opaque one with JPEG. JPEG begins with WebP when
+available and JPEG otherwise. Other see-through images prefer WebP then PNG; opaque images prefer WebP then JPEG
 then PNG. A suitable unavailable output is never promoted by its extension.
 Intake and inspection retry obtain current capabilities before choosing defaults.
 
@@ -27,19 +28,19 @@ Intake and inspection retry obtain current capabilities before choosing defaults
 - **Easy to share** chooses balanced JPEG. Known sources larger than 1920 px
   on either axis fit within 1920 × 1920 px with aspect ratio preserved. Small
   or unknown-dimension sources retain their dimensions; there is no crop or
-  enlargement. Transparent sources retain the explicit flattening warning.
-- **Smaller file** chooses smaller-quality JPEG for an opaque image, including
+  enlargement. A see-through source is filled, which is said and shown before saving.
+- **Keep full size** chooses smaller-quality JPEG for an opaque image, including
   JPEG to JPEG. An alpha image uses smaller-quality WebP when available or
   lossless PNG otherwise, with an explicit warning that size may grow. It does
   not resize. PNG's quality enum controls compression effort, not pixel loss.
 - **Keep transparency** chooses PNG at original dimensions only for an image
-  with alpha. It does not add transparency to an opaque photo.
+  that is really see-through. An alpha channel without a clear pixel does not count. It does not add transparency to an opaque photo.
 
 Each selected image is resolved separately. Incompatible items stay unchanged.
 Outcomes retain metadata, animation consent, background, destination and
 collision policy. Manual controls remain editable, and the outcome's pressed
 state reflects its current settings rather than a separate remembered label.
-Size claims come only from the final re-probed artifact.
+Size claims come only from a real encode: the saved artifact, or a trial run of the same plan.
 
 ## Video
 

@@ -1,3 +1,4 @@
+import { languageOf, type LanguagePreference } from "../i18n";
 import type { CollisionPolicy, MetadataPolicy } from "../types";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -5,6 +6,8 @@ export type ThemePreference = "system" | "light" | "dark";
 export interface PreferencesV1 {
   schemaVersion: 1;
   theme: ThemePreference;
+  /** Added after the first release, so older saved preferences do not have it. */
+  language: LanguagePreference;
   collisionPolicy: CollisionPolicy;
   imageMetadata: MetadataPolicy;
   videoMetadata: MetadataPolicy;
@@ -13,6 +16,7 @@ export interface PreferencesV1 {
 export const defaultPreferences: PreferencesV1 = {
   schemaVersion: 1,
   theme: "system",
+  language: "system",
   collisionPolicy: "suffix",
   imageMetadata: "remove",
   videoMetadata: "preserve",
@@ -26,7 +30,9 @@ export function loadPreferences(storage: Storage = window.localStorage): Prefere
     const raw = storage.getItem(STORAGE_KEY);
     if (raw) {
       const value: unknown = JSON.parse(raw);
-      if (isPreferencesV1(value)) return value;
+      if (isPreferencesV1(value)) {
+        return { ...value, language: languageOf(value.language) ?? "system" };
+      }
     }
     const legacyTheme = storage.getItem(LEGACY_THEME_KEY);
     if (legacyTheme === "light" || legacyTheme === "dark") {

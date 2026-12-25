@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
 import {
+  appPage,
   environmentWithoutInheritedEngine,
   reserveLoopbackPort,
   sha256,
@@ -14,6 +15,7 @@ const repositoryRoot = resolve(import.meta.dirname, "..");
 const defaultApp = resolve(repositoryRoot, "src-tauri", "target", "release", "morflo.exe");
 const appPath = resolve(process.env.MORFLO_NATIVE_APP ?? defaultApp);
 const evidenceRoot = resolve(repositoryRoot, "work", "morflo", "native-cancellation-windows");
+const rounds = Number(process.env.MORFLO_CANCEL_ROUNDS ?? 3);
 const runId = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
 const runRoot = join(evidenceRoot, runId);
 const sourceName = "Cancel me 京都 🧳 O'Reilly.mp4";
@@ -69,6 +71,7 @@ const startedAt = performance.now();
 
 let app;
 let browser;
+let bystander;
 try {
   const port = await reserveLoopbackPort();
   const debugArgument = `--remote-debugging-port=${port}`;
@@ -90,42 +93,56 @@ try {
   const endpoint = `http://127.0.0.1:${port}`;
   const target = await waitForWebViewTarget(endpoint, app);
   browser = await chromium.connectOverCDP(endpoint);
-  const page = browser
-    .contexts()
-    .flatMap((context) => context.pages())
-    .find((candidate) => candidate.url().includes("tauri.localhost"));
-  if (!page) throw new Error("Connected to WebView2, but Morflo's app target was not present.");
+  const page = await appPage(browser);
 
-  await page.getByRole("heading", { name: "Conversion queue" }).waitFor({ timeout: 30_000 });
-  await page.locator(".file-identity strong", { hasText: sourceName }).waitFor();
-  await page.getByRole("button", { name: /Web-friendly WebM/u }).click();
-  await page.getByRole("button", { name: "Convert", exact: true }).click();
-  const cancel = page.getByRole("button", { name: `Cancel ${sourceName}` });
-  await cancel.waitFor({ timeout: 30_000 });
-  const cancelStartedAt = performance.now();
-  await cancel.click();
-  const row = page.locator(".file-row", { hasText: sourceName });
-  await row.getByText("Canceled", { exact: true }).waitFor({ timeout: 5_000 });
-  const cancellationMs = Math.round(performance.now() - cancelStartedAt);
+  await page.getByRole("heading", { name: sourceName }).waitFor({ timeout: 30_000 });
+  await page.getByRole("button", { name: /^WebM/u }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  // Someone else's encoder, which no cancel may touch.
+  bystander = spawn(
+    "ffmpeg",
+    [..."-nostdin -v quiet -re -f lavfi -i testsrc2=d=600 -f null -".split(" ")],
+    {
+      shell: false,
+      stdio: "ignore",
+      windowsHide: true,
+    },
+  );
+  const facts = page.getByRole("region", { name: "Result" });
+  const times = [];
+  for (let round = 1; round <= rounds; round += 1) {
+    if (round > 1) {
+      await facts.getByRole("button", { name: "Try again" }).click();
+      await page.getByRole("button", { name: /^WebM/u }).click();
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+    }
+    await facts.getByText("Encoding", { exact: true }).waitFor({ timeout: 30_000 });
+    // Cancel at different moments, from the first bytes to a well-filled file.
+    await page.waitForTimeout((round % 4) * 400);
+    const cancelStartedAt = performance.now();
+    await page.getByRole("button", { name: `Cancel ${sourceName}` }).click();
+    await facts.getByText("Canceled", { exact: true }).waitFor({ timeout: 15_000 });
+    times.push(Math.round(performance.now() - cancelStartedAt));
+
+    if (await stat(finalOutput).catch(() => undefined)) {
+      throw new Error("A canceled conversion published a final output.");
+    }
+    const leftovers = (await readdir(runRoot)).filter((name) => name.includes(".morflo-part"));
+    if (leftovers.length > 0) {
+      throw new Error(`Round ${round} left partial outputs: ${leftovers.join(", ")}`);
+    }
+    if (listDirectFfmpegChildren(app.pid).length > 0) {
+      throw new Error(`Round ${round} left an encoder running.`);
+    }
+    if (bystander.exitCode !== null) throw new Error("Another program's encoder was stopped.");
+  }
+  const cancellationMs = Math.max(...times);
   if (cancellationMs >= 2_500) {
-    throw new Error(`Native cancellation took ${cancellationMs} ms.`);
+    throw new Error(`Native cancellation took ${cancellationMs} ms: ${times.join(", ")}`);
   }
-  await page.waitForTimeout(500);
   await page.screenshot({ path: join(runRoot, "01-native-canceled.png") });
-
-  if (await stat(finalOutput).catch(() => undefined)) {
-    throw new Error("A canceled conversion published a final output.");
-  }
-  const leftovers = (await readdir(runRoot)).filter((name) => name.includes(".morflo-part"));
-  if (leftovers.length > 0) {
-    throw new Error(`Recognized partial outputs remain: ${leftovers.join(", ")}`);
-  }
   if ((await sha256(sourcePath)) !== sourceHashBefore)
     throw new Error("The source video changed.");
-  const survivingMediaChildren = listDirectFfmpegChildren(app.pid);
-  if (survivingMediaChildren.length > 0) {
-    throw new Error(`FFmpeg child processes survived cancellation: ${survivingMediaChildren}`);
-  }
 
   const result = {
     environment: "Windows 11 x64; installed release Tauri WebView2",
@@ -137,15 +154,18 @@ try {
     sourceBytes: (await stat(sourcePath)).size,
     sourceHashPreserved: true,
     cancellationMs,
+    rounds: times,
+    otherEncoderUntouched: true,
     finalOutputPublished: false,
-    partialOutputsRemaining: leftovers.length,
-    survivingFfmpegChildren: survivingMediaChildren.length,
+    partialOutputsRemaining: 0,
+    survivingFfmpegChildren: 0,
     elapsedMs: Math.round(performance.now() - startedAt),
     screenshot: join(runRoot, "01-native-canceled.png"),
   };
   await writeFile(join(runRoot, "result.json"), `${JSON.stringify(result, null, 2)}\n`, "utf8");
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 } finally {
+  bystander?.kill();
   await browser?.close().catch(() => undefined);
   if (app && app.exitCode === null) {
     app.kill();

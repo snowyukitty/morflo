@@ -101,12 +101,9 @@ questions are considered.
 10. Sign the application, installer, and sidecars as required; do not confuse
     code signing with license clearance.
 
-## Current release constraint
+## Morflo 0.4.0
 
-Unsigned Morflo builds may discover the compatible development engine locally.
-Normal package construction is engine-free, and the opt-in staging gate exists
-without an approved candidate or committed digest. A public, normal-use
-installer remains blocked on an exact reviewed redistributable engine, the
-owner's application-license/distribution decisions, applicable notice/source
-obligations, patent review, and signing. This limitation does not block
-application implementation or engine-free local packaging.
+The Windows installer contains no media engine and downloads none. Morflo looks for an
+FFmpeg that is already on the computer, tells people when there is none, and converts
+common pictures without it. The checklist above applies only to a future package that
+would bring an engine along.

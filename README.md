@@ -8,58 +8,74 @@ an image engine built into the app: no account, upload, or FFmpeg setup required
 Video conversion and animated GIF creation use a compatible locally installed
 FFmpeg/ffprobe pair when one is available.
 
-**[See the next Morflo at morflo.pages.dev](https://morflo.pages.dev/)**, in English, Japanese and
-Traditional Chinese. It shows a new window that is not in this repository yet: the
-source and the pictures below are the earlier 0.3.0 design. Neither has a public download.
+**[Download Morflo 0.4.0 for Windows](https://github.com/snowyukitty/morflo/releases/latest)** ·
+[See the introduction page](https://morflo.pages.dev/)
 
 [Getting started](docs/guides/getting-started.md) ·
 [Compress images](docs/guides/compress-images-offline.md) ·
+[Output size limits](docs/guides/output-size-limit.md) ·
 [Supported formats](#supported-formats) ·
 [Roadmap](docs/product/roadmap.md) ·
 [Contribute](CONTRIBUTING.md)
 
-![Morflo pairs three source images with actual outputs and measured size changes](docs/assets/ledger/morflo-1200x750.png)
+![A photo on the washing line: the original on the left of the peg, the JPEG on the right, both sizes, and the other ways to convert it hanging below](docs/assets/washing-line/morflo-1200x750.png)
 
-_Real local conversions of three original illustrations: two smaller JPEGs and
-a transparent PNG that grew by 1.1%. This portfolio view is a continuous crop
-of the native ledger with an external brand header.
-[Full native window](docs/assets/ledger/native-window.png) ·
-[Capture procedure and sample provenance](docs/quality/showcase-capture.md)._
+_The real app with one of the project's own drawings, really converted and not
+yet saved, on a computer without FFmpeg. [At night](docs/assets/washing-line/photo-night.png) ·
+[Several files](docs/assets/washing-line/all-saved.png) ·
+[How the pictures are made](docs/quality/showcase-capture.md)._
 
-## Choose what you need
+## The washing line
 
-- **Easy to share** prepares a balanced JPEG, fitting large images within
-  1920 × 1920 px without stretching or enlarging smaller images. Transparent
-  areas use the background you choose, with a visible warning.
-- **Smaller file** tries a smaller-quality JPEG for opaque images. Transparent
-  images use WebP when available, or alpha-preserving PNG with the built-in
-  engine. The actual result can be larger; the receipt tells you.
-- **Keep transparency** selects PNG at the original dimensions for images
-  with transparency.
-- **Batch processing** applies an outcome separately to compatible selected
-  images. Each file retains its metadata and animation choices.
-- **Measured results** show the actual output format, dimensions, bytes and
-  signed size change beside each unchanged source. Planned outputs stay clearly
-  labeled until conversion finishes. Batch totals count only successful,
-  measured files. Reveal each result directly in its folder.
-- **Finish interrupted batches** filters failed and canceled files into Needs
-  attention. Prepare retries together, review the preserved settings, then
-  convert. Successful outputs stay available and are not processed again.
+A file hangs on a line. Its size is its weight, so a heavy file pulls the line
+down, and saving is the wash. The original is never washed: it stays as it was.
 
-Manual format, quality and dimension controls remain under **Manual settings**.
-Selection changes settings; **Convert** processes all ready files. Animated
-sources require an explicit first-frame choice before still-image conversion.
+- **See it first.** The selected picture is converted for real in temporary
+  storage and hung beside the original, with its measured size. Slide the red
+  peg to compare, look **Up close**, or **Check the lint** to see where the
+  picture changed most. Nothing is saved until **Save**.
+- **Easy to share** makes a balanced JPEG and fits large pictures within
+  1920 × 1920 px. Small pictures are not enlarged.
+- **Keep full size** keeps the dimensions and makes the file lighter: JPEG, or
+  WebP for a picture you can see through.
+- **Keep transparency** writes a PNG. A see-through picture starts with a way that
+  keeps it. A way that fills the clear parts says so and shows the filled result
+  before you save.
+- **Under … MB** sets a maximum for a picture. Limits for MP4 and WebM, and
+  limits in KB, are under **Change…**. Only results that fit are saved, and an
+  impossible limit reports an error. PNG and ICO stay lossless; GIF has no limit.
+- **Your own way** opens format, size, quality, metadata, destination and what to
+  do when a file already exists.
+- **Every way shows its own measured size.** A result can be heavier than its
+  original. Morflo says so before you save.
+- **Several files** hang side by side. Wash them all the same way, or choose a way
+  for each. Totals count only measured files.
+- **Interrupted batches** keep what was saved. Canceled and failed files wait
+  under **Needs attention** and can be prepared again together.
+- **Video** becomes MP4, WebM or a short GIF. Slide two pegs along real frames to
+  choose the moment.
 
-## Availability
+Everything works from the keyboard. The interface speaks English, Japanese and
+Traditional Chinese, and has a day and a night.
 
-The current source checkpoint is **0.3.0**. Windows 11 x64 is the primary target.
-A public installer has not been published; use the
-[development instructions](docs/development.md) to build from source.
-Local Windows installers are unsigned. A source checkpoint does not claim a
-signed, publicly distributed release.
+**Save** converts all ready files. An animated picture asks before it becomes its
+first frame.
 
-Linux has earlier local WSL2/WSLg package evidence. macOS has no completed
-runtime validation. See the [platform and release checklist](docs/quality/release-checklist.md).
+## Download
+
+[Get Morflo 0.4.0](https://github.com/snowyukitty/morflo/releases/latest), a Windows
+installer for one person's account. No administrator is needed.
+
+- **Windows 11, 64-bit.** Windows 10, macOS and Linux builds are not offered.
+- **The file is not signed.** Windows may warn, and a PC with Smart App Control turned
+  on will not open it. The release page lists the SHA-256 to compare.
+- **Videos, GIFs and AVIF need FFmpeg**, a free program that does not come with Morflo.
+  JPEG, PNG, WebP and ICO pictures do not, though JPEGs come out lighter with it. In Morflo, **Settings → Open engine
+  diagnostics** shows how to add it.
+- **WebView2** is part of Windows 11. If it is missing, the installer downloads it from
+  Microsoft.
+
+You can also [build it from source](docs/development.md).
 
 ## Supported formats
 
@@ -69,16 +85,15 @@ extension alone never makes an output available.
 | Work                        | Built into Morflo                     | With a compatible local media engine                   |
 | --------------------------- | ------------------------------------- | ------------------------------------------------------ |
 | Read common images          | PNG, JPEG, WebP, GIF, BMP, TIFF, ICO  | Additional formats depend on the engine                |
-| Write images                | PNG, JPEG, multi-resolution ICO       | WebP and AVIF when validated encoders are available    |
+| Write images                | PNG, JPEG, WebP, multi-resolution ICO | AVIF as well, when a validated encoder is available    |
 | Resize and batch images     | Yes                                   | Yes                                                    |
-| Preserve transparency       | PNG and ICO                           | PNG, WebP, AVIF and ICO as supported                   |
+| Preserve transparency       | PNG, WebP and ICO                     | PNG, WebP, AVIF and ICO as supported                   |
 | Keep source metadata        | Unavailable; choose Remove explicitly | Best-effort mapping, not byte-identical preservation   |
 | Convert video               | Unavailable                           | MP4 and WebM when required codecs are available        |
 | Create a short animated GIF | Unavailable                           | Local moment strip, range preview and palette pipeline |
 | HEIC/HEIF                   | Not verified                          | Not advertised as supported                            |
 
-WebP **input** works with the built-in engine even though WebP **output** needs
-a media engine. [Conversion evidence](docs/media/conversion-matrix.md) separates
+[Conversion evidence](docs/media/conversion-matrix.md) separates
 built-in tests from development-engine tests. No media-engine binary is included
 in the source repository or ordinary package.
 
@@ -91,8 +106,8 @@ in the source repository or ordinary package.
   by default; replacement is never silent.
 - Output is written to an owned temporary file and published only after a
   successful conversion and output inspection.
-- Queue history and previews are session-only. Visible ledger thumbnails load
-  serially and are released offscreen; the selected output has a larger preview.
+- The list of files and their previews last only for the session. Thumbnails load
+  one at a time and are released offscreen.
 - On Windows, Morflo can be an **Open with** candidate for its conservative
   handler set. It does not take over your default apps.
 
@@ -100,12 +115,13 @@ in the source repository or ordinary package.
 
 - [Convert PNG to JPEG and WebP to PNG](docs/guides/convert-images.md)
 - [Compress and resize images offline](docs/guides/compress-images-offline.md)
+- [Fit images and videos within an output size limit](docs/guides/output-size-limit.md)
 - [Recover an interrupted batch](docs/guides/batch-recovery.md)
 - [Report a bug](https://github.com/snowyukitty/morflo/issues/new?template=bug_report.yml)
 - [Suggest an improvement](https://github.com/snowyukitty/morflo/issues/new?template=feature_request.yml)
 - [Security reporting](SECURITY.md)
 - [Build, test and package](docs/development.md)
-- [Changelog](CHANGELOG.md) and [roadmap](docs/product/roadmap.md)
+- [Changelog](CHANGELOG.md), [credits](CREDITS.md) and [roadmap](docs/product/roadmap.md)
 
 ## License
 
@@ -115,3 +131,11 @@ See [LICENSING.md](LICENSING.md) and [third-party notices](THIRD_PARTY_NOTICES.m
 An external FFmpeg build has its own terms. Redistributing an engine requires
 separate review of the exact build; see
 [media-engine distribution](docs/legal/media-engine-distribution.md).
+
+## Credit
+
+Made by [Snowy](https://github.com/snowyukitty), who designed, drew and wrote it.
+つくった人：[Snowy](https://github.com/snowyukitty) · 作者：[Snowy](https://github.com/snowyukitty)
+
+A ready-made credit line, and everybody whose work is inside Morflo, is in
+[CREDITS.md](CREDITS.md).

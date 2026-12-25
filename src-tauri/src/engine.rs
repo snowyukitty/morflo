@@ -70,7 +70,7 @@ impl EngineRuntime {
             ConversionError::new(
                 ConversionErrorCode::EngineMissing,
                 "This step needs a local media engine",
-                "Morflo's built-in engine converts images. Install a compatible FFmpeg build or choose an engine folder in Diagnostics for video, GIF, WebP and AVIF.",
+                "Morflo's built-in engine converts images. Install a compatible FFmpeg build or choose an engine folder in Diagnostics for video, GIF and AVIF.",
             )
         })
     }
@@ -275,7 +275,7 @@ async fn discover_engine(
     };
     // A missing media engine is no longer a failure. Morflo continues on its
     // built-in image engine and keeps the reason, so Diagnostics can still
-    // explain exactly what video, GIF, WebP and AVIF output would need.
+    // explain exactly what video, GIF and AVIF output would need.
     Ok(EngineRuntime::native_only(details))
 }
 
@@ -355,11 +355,7 @@ fn development_engine_candidates() -> Vec<EngineCandidate> {
     }
 
     if let (Ok(ffmpeg), Ok(ffprobe)) = (which::which("ffmpeg"), which::which("ffprobe")) {
-        candidates.push(EngineCandidate {
-            ffmpeg,
-            ffprobe,
-            source: EngineSource::System,
-        });
+        candidates.push(installed_pair(ffmpeg, ffprobe));
     }
 
     #[cfg(windows)]
@@ -390,6 +386,7 @@ fn current_windows_path_candidates() -> Vec<EngineCandidate> {
             if !candidate.ffmpeg.is_file() || !candidate.ffprobe.is_file() {
                 continue;
             }
+            let candidate = installed_pair(candidate.ffmpeg, candidate.ffprobe);
             let key = format!(
                 "{}|{}",
                 candidate.ffmpeg.to_string_lossy().to_ascii_lowercase(),
@@ -463,6 +460,17 @@ fn pair_in(directory: PathBuf, source: EngineSource) -> EngineCandidate {
         ffmpeg: directory.join(engine_filename("ffmpeg")),
         ffprobe: directory.join(engine_filename("ffprobe")),
         source,
+    }
+}
+
+/// An FFmpeg the computer already offers on its path. Package managers such as
+/// winget put a link there, so the file behind it is the one checked and started.
+fn installed_pair(ffmpeg: PathBuf, ffprobe: PathBuf) -> EngineCandidate {
+    let behind = |path: PathBuf| dunce::canonicalize(&path).unwrap_or(path);
+    EngineCandidate {
+        ffmpeg: behind(ffmpeg),
+        ffprobe: behind(ffprobe),
+        source: EngineSource::System,
     }
 }
 
@@ -637,6 +645,38 @@ mod tests {
                 .technical_details
                 .as_deref()
                 .is_some_and(|details| details.contains("MANIFEST_TRUST_PIN_MISSING"))
+        );
+    }
+
+    /// winget links to FFmpeg from a folder on the path when it may.
+    #[test]
+    fn an_installed_engine_behind_a_link_is_accepted() {
+        let root = tempdir().expect("create folder");
+        let real = root.path().join("package");
+        let links = root.path().join("links");
+        std::fs::create_dir_all(&real).expect("create package");
+        std::fs::create_dir_all(&links).expect("create links");
+        for stem in ["ffmpeg", "ffprobe"] {
+            let name = engine_filename(stem);
+            std::fs::write(real.join(&name), b"engine").expect("write engine");
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::symlink_file(real.join(&name), links.join(&name));
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(real.join(&name), links.join(&name));
+            if linked.is_err() {
+                // Windows lets only some accounts create links.
+                eprintln!("skipped: this account may not create links");
+                return;
+            }
+        }
+        let direct = pair_in(links.clone(), EngineSource::System);
+        assert!(validate_candidate(&direct).is_err());
+        let resolved = installed_pair(direct.ffmpeg, direct.ffprobe);
+        validate_candidate(&resolved).expect("accept the file behind the link");
+        assert!(
+            resolved
+                .ffmpeg
+                .ends_with(Path::new("package").join(engine_filename("ffmpeg")))
         );
     }
 

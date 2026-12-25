@@ -39,6 +39,7 @@ pnpm tauri:dev
 Useful commands:
 
 ```powershell
+pnpm build:frontend        # once in a new checkout: the Rust checks need dist/
 pnpm check                 # formatting, lint, TypeScript, Rust fmt + Clippy
 pnpm test                  # frontend and Rust unit tests
 pnpm test:real             # ignored-by-default real-engine tests; no mocks
@@ -49,9 +50,12 @@ pnpm engine:dossier --dir C:\absolute\candidate `
   --out C:\absolute\evidence\candidate-dossier.json --allow-execution
                             # deterministic, explicitly unreviewed candidate evidence
 pnpm test:native:windows   # release EXE + native WebView2 + real conversion
+pnpm test:native:size:windows  # same-format limits, rejection, source/collision safety
+pnpm test:native:cut-short:windows  # a picture with a missing part is told, left out, and saved only when chosen
 pnpm test:native:gif:windows    # real moments, range preview, GIF, and receipt
 pnpm test:native:cancel:windows # real release encode + process-tree cleanup
-pnpm test:native:open-with:windows    # real second-process file handoff
+pnpm test:native:open-with:windows    # real second-process file handoff; needs MORFLO_NATIVE_APP
+pnpm trial:windows         # a folder that starts by double-click, apart from an installed Morflo
 pnpm test:installer:open-with:windows # reversible registry install/uninstall audit
 pnpm build                 # frontend plus target-platform release binary
 pnpm package               # unsigned NSIS package on a compatible Windows host
@@ -134,12 +138,19 @@ pnpm tauri build --bundles deb
 Fixture generation is deterministic and synthetic; no third-party media is
 downloaded or committed.
 
-## Quality checkpoint
+## Checks before a change is finished
 
 Run `pnpm verify:quality` for formatting, lint, types, Rust, unit/integration and
 browser checks, frontend build, privacy audit, and full npm dependency audit.
 Run `pnpm verify` before a release checkpoint. Native Windows journeys require
 a current release executable and generated fixtures.
+
+`pnpm test:native:size:windows` additionally uses local FFmpeg/ffprobe to generate
+synthetic JPEG/MP4 inputs and independently validate outputs. It drives the real
+size controls for JPEG-to-JPEG and MP4-to-MP4, rejects an impossible PNG limit,
+preserves source/existing-output hashes and verifies both audio tracks, full
+duration, dimensions, byte ceilings and temporary cleanup. Use `MORFLO_NATIVE_APP`
+to target the installed executable; evidence stays under ignored `work/` paths.
 
 `pnpm samples:showcase` creates the owned illustration set used by
 `pnpm test:native:ledger:windows`. That native journey tests a twenty-image batch,
@@ -154,6 +165,5 @@ then compiles Windows, Linux and both macOS architectures. It does not upload
 or publish binaries. Dispatch only when the result will inform a decision.
 Compilation alone is not packaged runtime validation.
 
-See [architecture](architecture/overview.md), [acceptance](quality/acceptance.md),
-[release checklist](quality/release-checklist.md), and
+See [architecture](architecture/overview.md), [scope](product/scope.md), and
 [media-engine distribution](legal/media-engine-distribution.md).
