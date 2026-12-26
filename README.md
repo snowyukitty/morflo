@@ -128,6 +128,8 @@ in the source repository or ordinary package.
 Morflo's source, including its built-in image engine, is dual licensed under
 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.
 See [LICENSING.md](LICENSING.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
+The drawings, the icon and the name Morflo are Snowy's own and not under those
+licenses; [ARTWORK.md](ARTWORK.md) says what you may do with them.
 An external FFmpeg build has its own terms. Redistributing an engine requires
 separate review of the exact build; see
 [media-engine distribution](docs/legal/media-engine-distribution.md).

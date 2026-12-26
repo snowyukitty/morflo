@@ -34,5 +34,5 @@ in English, Japanese and Traditional Chinese under `src/i18n`. Useful documentat
 accessible screenshots and reproducible troubleshooting.
 
 Explain the problem, resulting behavior and actual checks in a pull request.
-Contributions are licensed under MIT OR Apache-2.0, as described in
-[LICENSING.md](LICENSING.md). Be respectful, specific and constructive.
+Issues and pull requests are very welcome. Code is licensed under MIT OR Apache-2.0, as
+described in [LICENSING.md](LICENSING.md); for drawings see [ARTWORK.md](ARTWORK.md). Be respectful, specific and constructive.

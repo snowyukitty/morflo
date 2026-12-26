@@ -1,6 +1,6 @@
 # License
 
-Morflo is licensed under either of
+Morflo's code is licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
   <https://www.apache.org/licenses/LICENSE-2.0>)
@@ -16,12 +16,17 @@ two suits you; you do not need to satisfy both.
 ## Contributions
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in Morflo by you, as defined in the Apache-2.0 license, shall be
+for inclusion in Morflo's code by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
 
 ## What this covers, and what it does not
 
 This license covers Morflo's own source, including its built-in image engine.
+
+It does **not** cover the artwork: the drawings and characters, also where they are
+written as code, the icon and the name Morflo. Those are Snowy's own;
+[ARTWORK.md](ARTWORK.md) has their terms.
+
 Third-party components compiled into Morflo keep their own licences. Most are
 permissive; four small Rust crates are under MPL-2.0 and are used unchanged. All are
 recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Who made what is in

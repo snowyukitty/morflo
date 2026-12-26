@@ -10,9 +10,9 @@ If you use, share or write about Morflo, this line says it all:
 
 ## If you make your own version
 
-You are welcome to. One friendly request: give it its own name and its own icon, so
-that people can tell the two apart. This is a request. The licence is
-[MIT OR Apache-2.0](LICENSING.md), and nothing here adds to it.
+You are welcome to build on the code, which is under [MIT OR Apache-2.0](LICENSING.md).
+The sheepdog, the other drawings, the icon and the name stay Snowy's: a version you
+publish needs its own. [ARTWORK.md](ARTWORK.md) says what you may do without asking.
 
 ## Work by others inside Morflo
 

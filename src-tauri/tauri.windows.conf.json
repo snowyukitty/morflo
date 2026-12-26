@@ -2,6 +2,7 @@
   "bundle": {
     "resources": {
       "licenses/THIRD-PARTY-LICENSES.txt": "licenses/THIRD-PARTY-LICENSES.txt",
+      "../ARTWORK.md": "licenses/ARTWORK.md",
       "../LICENSE-MIT": "licenses/Morflo-LICENSE-MIT.txt",
       "../LICENSE-APACHE": "licenses/Morflo-LICENSE-APACHE.txt"
     }
